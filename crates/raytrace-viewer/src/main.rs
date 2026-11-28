@@ -4,6 +4,7 @@
 mod camera;
 mod job;
 mod overlay;
+mod preview;
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -19,6 +20,7 @@ use raytrace::{Display, PhotonMaps, Scene, World};
 use camera::OrbitCamera;
 use job::{Job, JobInput, Stage};
 use overlay::{OverlayOptions, OverlayPoint};
+use preview::PreviewScale;
 
 /// After the last camera movement, wait this long before the full render.
 const SETTLE_TIME: Duration = Duration::from_millis(150);
@@ -60,6 +62,8 @@ struct Viewer {
     camera: Option<OrbitCamera>,
     /// When the camera last moved, while a navigation gesture is in progress.
     last_camera_move: Option<Instant>,
+    /// Preview resolution, tuned to keep camera moves responsive.
+    preview_scale: PreviewScale,
     display: Display,
     /// Re-upload the texture (display settings changed).
     display_dirty: bool,
@@ -84,6 +88,7 @@ impl Viewer {
             message: None,
             camera: None,
             last_camera_move: None,
+            preview_scale: PreviewScale::default(),
             display: Display::default(),
             display_dirty: false,
             show_photons: false,
@@ -134,6 +139,7 @@ impl Viewer {
                 photon: self.photon.clone(),
                 view,
                 preview_only,
+                preview_scale: self.preview_scale.divisor(),
                 cached_maps,
             },
             ctx.clone(),
@@ -167,6 +173,9 @@ impl Viewer {
         }
         if let Some(maps) = job.built_maps.lock().unwrap().take() {
             self.maps = Some((self.photon.clone(), maps));
+        }
+        if let Some(took) = job.preview_time.lock().unwrap().take() {
+            self.preview_scale = self.preview_scale.adjust(took);
         }
     }
 
@@ -258,6 +267,7 @@ impl Viewer {
                 ui.end_row();
             });
             ui.checkbox(&mut r.checker_background, "Checker background");
+            ui.checkbox(&mut r.transparent, "Transparent background (alpha PNG)");
             ui.checkbox(&mut r.reflections, "Reflections");
             ui.checkbox(&mut r.refractions, "Refractions");
             ui.checkbox(&mut r.shadows, "Shadows");
@@ -424,12 +434,16 @@ impl Viewer {
             let status = match job.stage() {
                 Stage::Photons => "Tracing photons…".to_string(),
                 Stage::Preview => "Preview…".to_string(),
+                Stage::Refining { pass, passes } => format!("Refining {pass}/{passes}"),
                 Stage::Rendering => format!("Rendering {}×{}", job.width, job.height),
                 Stage::Done { photons, render } => match photons {
                     Some(p) => format!("Done: photons {p:.2?}, render {render:.2?}"),
                     None => format!("Done in {render:.2?}"),
                 },
-                Stage::Previewed => "Preview".to_string(),
+                Stage::Previewed { scale, took } => match scale {
+                    1 => format!("Preview in {took:.0?}"),
+                    _ => format!("Preview at 1/{scale} size in {took:.0?}"),
+                },
                 Stage::Cancelled => "Cancelled".to_string(),
             };
             ui.add(egui::ProgressBar::new(job.progress()).text(status));

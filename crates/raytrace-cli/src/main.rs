@@ -1,4 +1,6 @@
+mod layers;
 mod orbit;
+mod preview;
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -54,6 +56,23 @@ enum Command {
         #[arg(long)]
         gif: Option<PathBuf>,
     },
+    /// Render a scene's [layers] as separate transparent PNGs with exact
+    /// sRGB colors (UI graphics such as knobs), then update the folder's
+    /// preview sheet.
+    Layers {
+        #[command(flatten)]
+        scene: SceneArgs,
+        /// Directory for the layer PNGs.
+        #[arg(short, long)]
+        output: PathBuf,
+        /// Skip writing preview.png into the output directory.
+        #[arg(long)]
+        no_preview: bool,
+    },
+    /// Write preview.png for a folder of knob-*@4x.png and
+    /// slider-thumb*@4x.png graphics: the controls as the zi plugins draw
+    /// them, at several values and accent colors.
+    Preview { dir: PathBuf },
     /// Convert a 2011 Java-app XML .scene file to TOML.
     Convert {
         input: PathBuf,
@@ -101,12 +120,19 @@ struct SceneArgs {
     no_irradiance_cache: bool,
     #[arg(long)]
     soft_shadows: bool,
+    /// Render like the viewer's live preview: one sample per pixel, one
+    /// shadow ray per light, precomputed photon lookups, no final gather.
+    #[arg(long)]
+    interactive: bool,
     /// Exposure in stops (2^EV scale) applied when writing the PNG.
     #[arg(long, default_value_t = 0.0, allow_negative_numbers = true)]
     exposure: f64,
     /// Display gamma; 1.0 matches the original renderer, 2.2 ≈ sRGB.
     #[arg(long, default_value_t = 1.0)]
     gamma: f64,
+    /// Encode with the exact sRGB curve instead of --gamma.
+    #[arg(long)]
+    srgb: bool,
     /// Seed for photon emission.
     #[arg(long, default_value_t = 1)]
     seed: u64,
@@ -151,6 +177,10 @@ impl SceneArgs {
             p.final_gather = n;
         }
         p.irradiance_cache &= !self.no_irradiance_cache;
+        if self.interactive {
+            scene.file.render = scene.file.render.interactive();
+            scene.file.photon = scene.file.photon.interactive();
+        }
 
         let world = World::from_scene(&scene);
         eprintln!(
@@ -174,7 +204,12 @@ impl SceneArgs {
             );
             maps
         });
-        Ok(Loaded { scene, world, maps, display: Display { exposure: self.exposure, gamma: self.gamma } })
+        Ok(Loaded {
+            scene,
+            world,
+            maps,
+            display: Display { exposure: self.exposure, gamma: self.gamma, srgb: self.srgb },
+        })
     }
 }
 
@@ -225,6 +260,24 @@ fn main() -> Result<()> {
                 encode(&gif_args(&pattern, fps, w, !turntable && frames > 1, &gif), &gif)?;
             }
         }
+        Command::Layers { scene, output, no_preview } => {
+            let l = scene.load()?;
+            let Some(def) = l.scene.file.layers.clone() else {
+                bail!("{} has no [layers] table", scene.scene.display());
+            };
+            if l.maps.is_some() {
+                eprintln!("note: layers are rendered without photon mapping");
+            }
+            let display = Display { srgb: true, ..l.display };
+            let t = Instant::now();
+            let rendered = layers::render(&l.scene, &def)?;
+            eprintln!("rendered {} layers in {:.2?}", rendered.len(), t.elapsed());
+            layers::save(&rendered, &def, display, &output)?;
+            if !no_preview {
+                preview::write(&output)?;
+            }
+        }
+        Command::Preview { dir } => preview::write(&dir)?,
         Command::Convert { input, output, mesh_dir } => {
             let xml = std::fs::read_to_string(&input).with_context(|| format!("reading {}", input.display()))?;
             let scene = legacy::convert(&xml, &mesh_dir).with_context(|| format!("converting {}", input.display()))?;

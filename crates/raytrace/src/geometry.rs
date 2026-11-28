@@ -39,6 +39,14 @@ pub struct Hit {
     pub material: usize,
 }
 
+impl Hit {
+    /// The normal turned to face back along `dir`, toward where the ray came
+    /// from: the side of the surface the ray sees.
+    pub fn facing(&self, dir: DVec3) -> DVec3 {
+        if self.normal.dot(dir) > 0.0 { -self.normal } else { self.normal }
+    }
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct Triangle {
     pub v0: DVec3,
@@ -111,25 +119,36 @@ pub struct World {
     pub spheres: Vec<Sphere>,
     pub materials: Vec<Material>,
     pub lights: Vec<Light>,
+    /// Index into the scene's objects of the object each material belongs to.
+    pub material_object: Vec<usize>,
     bvh: Vec<BvhNode>,
 }
 
 impl World {
     /// A world with nothing in it.
     pub fn empty() -> Self {
-        Self { triangles: vec![], spheres: vec![], materials: vec![], lights: vec![], bvh: vec![] }
+        Self {
+            triangles: vec![],
+            spheres: vec![],
+            materials: vec![],
+            lights: vec![],
+            material_object: vec![],
+            bvh: vec![],
+        }
     }
 
     pub fn from_scene(scene: &Scene) -> Self {
         let mut triangles = Vec::new();
         let mut spheres = Vec::new();
         let mut materials = Vec::new();
+        let mut material_object = Vec::new();
 
-        for (mesh, model) in &scene.objects {
+        for (object, (mesh, model)) in scene.objects.iter().enumerate() {
             let model = *model;
             let normal_mat = DMat3::from_mat4(model).inverse().transpose();
             let mat_base = materials.len() as u32;
             materials.extend(mesh.materials.iter().cloned());
+            material_object.resize(materials.len(), object);
 
             if mesh.is_sphere {
                 let m3 = DMat3::from_mat4(model);
@@ -158,7 +177,7 @@ impl World {
         let lights = scene.file.lights.iter().map(Light::from_def).collect();
 
         let bvh = build_bvh(&mut triangles);
-        Self { triangles, spheres, materials, lights, bvh }
+        Self { triangles, spheres, materials, lights, material_object, bvh }
     }
 
     /// Length of the diagonal of the box around all geometry.
@@ -382,7 +401,8 @@ mod tests {
         }
         let brute = tris.clone();
         let bvh = build_bvh(&mut tris);
-        let world = World { triangles: tris, spheres: vec![], materials: vec![], lights: vec![], bvh };
+        let world =
+            World { triangles: tris, spheres: vec![], materials: vec![], lights: vec![], material_object: vec![], bvh };
 
         for k in 0..200 {
             let target = DVec3::new((k % 23) as f64 * 0.9, (k % 19) as f64 * 1.05, -6.0);

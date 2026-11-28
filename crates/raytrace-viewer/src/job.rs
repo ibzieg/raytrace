@@ -1,4 +1,8 @@
 //! A render running on a background thread, which the UI polls each frame.
+//!
+//! A job traces photons if the cached maps don't fit its settings, then
+//! either renders one quick preview (while the camera moves) or refines the
+//! image with progressive interactive passes before the full render.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -6,24 +10,32 @@ use std::time::{Duration, Instant};
 
 use eframe::egui;
 use glam::{DMat4, DVec3};
-use raytrace::scene::{PhotonSettings, RenderSettings};
+use raytrace::scene::{Lookup, PhotonSettings, RenderSettings};
 use raytrace::{Image, PhotonMaps, Renderer, Scene, World};
 
-/// Renders smaller than this many pixels skip the low-res preview pass.
-const PREVIEW_MIN_PIXELS: usize = 200_000;
-const PREVIEW_DOWNSCALE: u32 = 4;
+/// Interactive passes averaged at full size before the full render starts.
+const REFINE_PASSES: u32 = 16;
 
 #[derive(Clone, Debug)]
 pub enum Stage {
     Photons,
     Preview,
+    /// Averaging interactive passes; `pass` of `passes` are done.
+    Refining {
+        pass: u32,
+        passes: u32,
+    },
     Rendering,
     Done {
         photons: Option<Duration>,
         render: Duration,
     },
-    /// A preview-only job (e.g. while dragging the camera) finished.
-    Previewed,
+    /// A preview-only job (e.g. while dragging the camera) finished: rendered
+    /// at 1/`scale` of the size, taking `took`.
+    Previewed {
+        scale: u32,
+        took: Duration,
+    },
     Cancelled,
 }
 
@@ -41,6 +53,8 @@ pub struct Job {
     pub built_maps: Mutex<Option<Arc<PhotonMaps>>>,
     /// The finished full-precision image, for saving.
     pub image: Mutex<Option<Image>>,
+    /// How long the preview took, for the UI to tune the preview size.
+    pub preview_time: Mutex<Option<Duration>>,
 }
 
 pub struct JobInput {
@@ -50,8 +64,10 @@ pub struct JobInput {
     pub photon: PhotonSettings,
     /// World-to-camera matrix.
     pub view: DMat4,
-    /// Stop after the low-res preview pass.
+    /// Render one quick preview and stop.
     pub preview_only: bool,
+    /// The preview renders at 1/`preview_scale` of the size.
+    pub preview_scale: u32,
     /// Reused when the photon settings haven't changed since they were built.
     pub cached_maps: Option<Arc<PhotonMaps>>,
 }
@@ -70,6 +86,7 @@ impl Job {
             stage: Mutex::new(Stage::Rendering),
             built_maps: Mutex::new(None),
             image: Mutex::new(None),
+            preview_time: Mutex::new(None),
         });
         let worker = job.clone();
         std::thread::spawn(move || worker.run(input, ctx));
@@ -81,11 +98,14 @@ impl Job {
     }
 
     pub fn is_running(&self) -> bool {
-        matches!(self.stage(), Stage::Photons | Stage::Preview | Stage::Rendering)
+        matches!(self.stage(), Stage::Photons | Stage::Preview | Stage::Refining { .. } | Stage::Rendering)
     }
 
     pub fn progress(&self) -> f32 {
-        self.rows_done.load(Ordering::Relaxed) as f32 / self.height as f32
+        match self.stage() {
+            Stage::Refining { pass, passes } => pass as f32 / passes as f32,
+            _ => self.rows_done.load(Ordering::Relaxed) as f32 / self.height as f32,
+        }
     }
 
     fn set_stage(&self, stage: Stage, ctx: &egui::Context) {
@@ -98,61 +118,108 @@ impl Job {
     }
 
     fn run(&self, input: JobInput, ctx: egui::Context) {
-        let mut photon_time = None;
-        let maps = if input.photon.enabled {
-            match input.cached_maps {
-                Some(m) => Some(m),
-                None => {
-                    self.set_stage(Stage::Photons, &ctx);
-                    let t = Instant::now();
-                    let m = Arc::new(PhotonMaps::build(&input.world, &input.photon, 1));
-                    photon_time = Some(t.elapsed());
-                    *self.built_maps.lock().unwrap() = Some(m.clone());
-                    Some(m)
-                }
-            }
-        } else {
-            None
-        };
+        let (maps, photon_time) = self.photon_maps(&input, &ctx);
         if self.cancelled() {
             return self.set_stage(Stage::Cancelled, &ctx);
         }
 
+        let interactive_render = input.render.interactive();
+        let interactive_photon = input.photon.interactive();
+        // Precompute the interactive lookups up front (once per photon maps),
+        // so preview timings measure only the frame.
+        if let Some(m) = &maps
+            && interactive_photon.lookup == Lookup::Precomputed
+        {
+            m.surface_points(&interactive_photon);
+        }
         let cam = &input.scene.file.camera;
-        let preview_settings = RenderSettings { samples: 1, ..input.render.clone() };
-        // Previews read the indirect map; final gathering waits for the full
-        // render so the camera stays responsive.
-        let preview_photon = PhotonSettings { final_gather: 0, ..input.photon.clone() };
         let mut renderer = Renderer {
             world: &input.world,
-            settings: &input.render,
+            settings: &interactive_render,
             photons: maps.as_deref(),
-            photon_settings: &input.photon,
+            photon_settings: &interactive_photon,
             view: input.view,
             window: cam.window,
             near: cam.near,
             far: cam.far,
+            pass: None,
+            layer: None,
         };
-        let t = Instant::now();
 
-        if input.preview_only || (self.width * self.height) as usize >= PREVIEW_MIN_PIXELS {
-            self.set_stage(Stage::Preview, &ctx);
-            renderer.settings = &preview_settings;
-            renderer.photon_settings = &preview_photon;
-            let (pw, ph) = (self.width / PREVIEW_DOWNSCALE, self.height / PREVIEW_DOWNSCALE);
-            if let Some(preview) = renderer.render_with(pw.max(1), ph.max(1), Some(&self.cancel), &|_, _| {}) {
-                self.blit_upscaled(&preview);
-                ctx.request_repaint();
-            }
-            renderer.settings = &input.render;
-            renderer.photon_settings = &input.photon;
-            if input.preview_only {
-                let stage = if self.cancelled() { Stage::Cancelled } else { Stage::Previewed };
-                return self.set_stage(stage, &ctx);
-            }
+        if input.preview_only {
+            return self.preview(&renderer, input.preview_scale, &ctx);
         }
+        let started = Instant::now();
+        if !self.refine(&mut renderer, &ctx) {
+            return self.set_stage(Stage::Cancelled, &ctx);
+        }
+        renderer.settings = &input.render;
+        renderer.photon_settings = &input.photon;
+        renderer.pass = None;
+        self.render_full(&renderer, &ctx, photon_time, started);
+    }
 
-        self.set_stage(Stage::Rendering, &ctx);
+    /// The cached photon maps, or new ones (and how long they took).
+    fn photon_maps(&self, input: &JobInput, ctx: &egui::Context) -> (Option<Arc<PhotonMaps>>, Option<Duration>) {
+        if !input.photon.enabled {
+            return (None, None);
+        }
+        if let Some(m) = &input.cached_maps {
+            return (Some(m.clone()), None);
+        }
+        self.set_stage(Stage::Photons, ctx);
+        let t = Instant::now();
+        let m = Arc::new(PhotonMaps::build(&input.world, &input.photon, 1));
+        *self.built_maps.lock().unwrap() = Some(m.clone());
+        (Some(m), Some(t.elapsed()))
+    }
+
+    /// One interactive frame at 1/`scale` of the size, shown enlarged.
+    fn preview(&self, renderer: &Renderer, scale: u32, ctx: &egui::Context) {
+        self.set_stage(Stage::Preview, ctx);
+        let scale = scale.max(1);
+        let started = Instant::now();
+        let preview = renderer.render_with(
+            (self.width / scale).max(1),
+            (self.height / scale).max(1),
+            Some(&self.cancel),
+            &|_, _| {},
+        );
+        let Some(preview) = preview else {
+            return self.set_stage(Stage::Cancelled, ctx);
+        };
+        let took = started.elapsed();
+        *self.preview_time.lock().unwrap() = Some(took);
+        self.blit_upscaled(&preview);
+        self.set_stage(Stage::Previewed { scale, took }, ctx);
+    }
+
+    /// Averages [`REFINE_PASSES`] interactive passes at full size, showing
+    /// the running average. False if cancelled.
+    fn refine(&self, renderer: &mut Renderer, ctx: &egui::Context) -> bool {
+        let mut sum = vec![DVec3::ZERO; (self.width * self.height) as usize];
+        for pass in 0..REFINE_PASSES {
+            self.set_stage(Stage::Refining { pass, passes: REFINE_PASSES }, ctx);
+            renderer.pass = Some(pass);
+            let Some(image) = renderer.render_with(self.width, self.height, Some(&self.cancel), &|_, _| {}) else {
+                return false;
+            };
+            let count = (pass + 1) as f64;
+            let mut out = self.pixels.lock().unwrap();
+            for ((total, shown), new) in sum.iter_mut().zip(out.iter_mut()).zip(&image.pixels) {
+                *total += *new;
+                *shown = *total / count;
+            }
+            drop(out);
+            self.updated.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+        }
+        true
+    }
+
+    /// The full-quality render, replacing the refined image row by row.
+    fn render_full(&self, renderer: &Renderer, ctx: &egui::Context, photons: Option<Duration>, started: Instant) {
+        self.set_stage(Stage::Rendering, ctx);
         let w = self.width as usize;
         let image = renderer.render_with(self.width, self.height, Some(&self.cancel), &|row, pixels| {
             let mut out = self.pixels.lock().unwrap();
@@ -162,13 +229,12 @@ impl Job {
             self.updated.store(true, Ordering::Relaxed);
             ctx.request_repaint();
         });
-
         match image {
             Some(image) => {
                 *self.image.lock().unwrap() = Some(image);
-                self.set_stage(Stage::Done { photons: photon_time, render: t.elapsed() }, &ctx);
+                self.set_stage(Stage::Done { photons, render: started.elapsed() }, ctx);
             }
-            None => self.set_stage(Stage::Cancelled, &ctx),
+            None => self.set_stage(Stage::Cancelled, ctx),
         }
     }
 

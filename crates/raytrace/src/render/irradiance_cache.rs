@@ -36,14 +36,6 @@ impl IrradianceCache {
         Self { records: Vec::new(), cells: HashMap::new(), cell_size: max_reach.max(1e-9) }
     }
 
-    pub fn len(&self) -> usize {
-        self.records.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.records.is_empty()
-    }
-
     fn cell(&self, p: DVec3) -> [i64; 3] {
         let c = (p / self.cell_size).floor();
         [c.x as i64, c.y as i64, c.z as i64]

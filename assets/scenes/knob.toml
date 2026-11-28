@@ -1,0 +1,120 @@
+# A rotary knob for plugin UI graphics, lit like a product shot: a large
+# softbox up and to the left (highlights on top, shadows down and right, as
+# the graphics spec asks), a dim fill from the right and a rim light below.
+# Regenerate the meshes with:
+#   cargo run -p raytrace --example knob -- assets/objects --accent-tip 5 \
+#       --pointer-raise 1 --bezel-height 3.5 --top-rings 6
+#
+# Units are canvas pixels: the window is the 64 × 64 canvas at z = 0. The
+# camera is far away with a narrow view, so the projection is nearly
+# orthographic. Render at 256 for the spec's 4x PNGs. `raytrace layers`
+# writes each layer of docs/GRAPHICS_SPEC.md in zi-audio-plugins as its own
+# PNG, plus preview.png:
+#   raytrace layers assets/scenes/knob.toml -o renders/knob
+# or the whole knob at once:
+#   raytrace render assets/scenes/knob.toml --srgb -o knob@4x.png
+
+[camera]
+eye = [0.0, 0.0, 2000.0]
+target = [0.0, 0.0, 0.0]
+up = [0.0, 1.0, 0.0]
+near = 2000.0
+far = 4000.0
+window = { left = -32.0, right = 32.0, bottom = -32.0, top = 32.0 }
+
+[[light]]  # key softbox, upper left
+position = [-60.0, 90.0, 110.0]
+size = [80.0, 80.0]
+normal = [0.42, -0.62, -0.66]
+diffuse = [0.95, 0.97, 1.0]
+specular = [1.0, 1.0, 1.0]
+
+[[light]]  # fill, right
+position = [120.0, -10.0, 70.0]
+size = [60.0, 60.0]
+normal = [-0.86, 0.07, -0.5]
+diffuse = [0.18, 0.2, 0.22]
+specular = [0.25, 0.27, 0.3]
+
+[[light]]  # rim, low and behind the bottom edge
+position = [10.0, -110.0, 25.0]
+size = [80.0, 20.0]
+normal = [-0.09, 0.97, -0.22]
+diffuse = [0.08, 0.09, 0.1]
+specular = [0.35, 0.38, 0.4]
+
+[[object]]
+mesh = "../objects/knob_ring.obj"
+layer = "ring"
+
+[[object]]
+mesh = "../objects/knob_body.obj"
+layer = "body"
+
+[[object]]
+mesh = "../objects/knob_pointer.obj"
+layer = "pointer"
+
+[[object]]
+mesh = "../objects/knob_accent.obj"
+layer = "accent"
+
+[render]
+height = 256
+samples = 16
+max_depth = 3
+shadows = true
+shadow_rays = 6
+transparent = true
+background = [0.02, 0.025, 0.03]
+
+[layers]
+prefix = "knob-"
+suffix = "@4x"
+rotating = ["pointer", "accent"]
+masks = ["accent"]
+
+# The accent tip is drawn (glowing white) in the pointer layer too, so the
+# translucent, tinted accent mask over it reads as a lit LED.
+[layers.also]
+pointer = ["accent"]
+
+[[layers.glow]]
+layer = "accent"
+radius = 1.8     # canvas pixels
+strength = 0.6
+core = 0.85
+
+[[layers.variant]]  # brighter pointer while the mouse is over the knob
+name = "pointer-hover"
+from = "pointer"
+exposure = 0.5
+
+# The raised pointer's shadow on the body, baked into the pointer layer so
+# it turns with it. Lit evenly from four sides, the shadow is a soft halo
+# that looks right at any angle.
+[[layers.shadow]]
+casters = ["pointer", "accent"]
+receivers = ["body"]
+into = "pointer"
+opacity = 0.9
+
+[[layers.shadow.light]]
+position = [0.0, 60.0, 60.0]
+size = [30.0, 30.0]
+normal = [0.0, -0.707, -0.707]
+
+[[layers.shadow.light]]
+position = [0.0, -60.0, 60.0]
+size = [30.0, 30.0]
+normal = [0.0, 0.707, -0.707]
+
+[[layers.shadow.light]]
+position = [60.0, 0.0, 60.0]
+size = [30.0, 30.0]
+normal = [-0.707, 0.0, -0.707]
+
+[[layers.shadow.light]]
+position = [-60.0, 0.0, 60.0]
+size = [30.0, 30.0]
+normal = [0.707, 0.0, -0.707]

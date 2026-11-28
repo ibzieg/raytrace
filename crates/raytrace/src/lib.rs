@@ -4,7 +4,6 @@
 //! [`PhotonMaps::build`] → [`Renderer::render`].
 
 pub mod geometry;
-pub mod irradiance_cache;
 pub mod legacy;
 pub mod light;
 pub mod material;
@@ -13,9 +12,10 @@ pub mod optics;
 pub mod photon;
 pub mod render;
 pub mod rng;
+pub mod sampling;
 pub mod scene;
 
 pub use geometry::World;
 pub use photon::PhotonMaps;
-pub use render::{Display, Image, Renderer};
+pub use render::{CameraRole, Display, Image, LayerView, Renderer};
 pub use scene::{Scene, SceneFile};

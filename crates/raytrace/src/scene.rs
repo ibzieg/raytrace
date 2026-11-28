@@ -4,7 +4,7 @@
 //! rows, so `transform[r][c]` is row `r`, column `c`, and translation lives in
 //! the last column.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -32,6 +32,133 @@ pub struct SceneFile {
     pub render: RenderSettings,
     #[serde(default)]
     pub photon: PhotonSettings,
+    /// How `raytrace layers` splits the scene into separate images.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layers: Option<LayersDef>,
+}
+
+/// Splits a scene into layers rendered as separate transparent images, for
+/// UI graphics that code stacks and turns (such as a knob whose pointer
+/// rotates over a fixed body). Objects join a layer with `layer = "name"`.
+///
+/// Each layer is rendered with the other layers' objects held out, so the
+/// layers stacked in scene order add up to the whole render. Fixed layers
+/// leave the rotating layers' objects out of the scene entirely, so nothing
+/// of them (such as their shadows) is baked into what doesn't turn.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct LayersDef {
+    /// Output files are `<prefix><layer><suffix>.png`, e.g. `knob-` +
+    /// `body` + `@4x`.
+    pub prefix: String,
+    pub suffix: String,
+    /// Layers that turn with the control's value.
+    pub rotating: Vec<String>,
+    /// Layers written as white masks with coverage in alpha, for code to
+    /// tint.
+    pub masks: Vec<String>,
+    /// Other layers' objects to show in a layer as well, e.g.
+    /// `pointer = ["accent"]` draws the accent tip in the pointer layer too,
+    /// so a translucent accent mask over it has something to show through.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub also: BTreeMap<String, Vec<String>>,
+    /// Extra copies of a layer, exposed differently (e.g. a brighter hover
+    /// pointer).
+    #[serde(rename = "variant", skip_serializing_if = "Vec::is_empty")]
+    pub variants: Vec<LayerVariant>,
+    /// Soft shadows, made with shadow catchers.
+    #[serde(rename = "shadow", skip_serializing_if = "Vec::is_empty")]
+    pub shadows: Vec<ShadowDef>,
+    /// Glows added around mask layers.
+    #[serde(rename = "glow", skip_serializing_if = "Vec::is_empty")]
+    pub glows: Vec<GlowDef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LayerVariant {
+    pub name: String,
+    /// The layer it copies.
+    pub from: String,
+    /// Stops added to the display exposure.
+    #[serde(default)]
+    pub exposure: f64,
+}
+
+/// A shadow: black, with alpha for how much light the casters block on the
+/// receivers (or on a matte ground plane facing the camera). It's written
+/// as its own layer, or merged under an existing layer with `into`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShadowDef {
+    /// Output layer name, when not merged `into` another layer.
+    pub name: String,
+    /// Layers whose objects cast the shadow (hidden from the camera).
+    pub casters: Vec<String>,
+    /// Layers the shadow falls on. Empty = a ground plane through `ground`.
+    pub receivers: Vec<String>,
+    /// Merge the shadow under this layer instead of writing it separately,
+    /// e.g. a rotating pointer's shadow on the fixed body, which must turn
+    /// with the pointer.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub into: Option<String>,
+    /// Lights for the shadow pass alone; the scene's lights when empty.
+    #[serde(rename = "light", skip_serializing_if = "Vec::is_empty")]
+    pub lights: Vec<LightDef>,
+    /// A point on the ground plane. Keep it a little below the casters'
+    /// bases, so camera rays passing through them still reach it.
+    pub ground: [f64; 3],
+    /// Scales the alpha: 1 = a fully blocked spot is opaque black.
+    pub opacity: f64,
+    /// Fade the shadow to nothing at this distance from the image centre,
+    /// in window units, starting `fade` before it. None = no limit.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub radius: Option<f64>,
+    pub fade: f64,
+    /// Fade the shadow to nothing at the image's edges over this many
+    /// window units, so a shadow that reaches them isn't cut off. 0 = none.
+    pub edge_fade: f64,
+}
+
+impl Default for ShadowDef {
+    fn default() -> Self {
+        Self {
+            name: "shadow".into(),
+            casters: Vec::new(),
+            receivers: Vec::new(),
+            into: None,
+            lights: Vec::new(),
+            ground: [0.0, 0.0, -0.01],
+            opacity: 1.0,
+            radius: None,
+            fade: 2.0,
+            edge_fade: 0.0,
+        }
+    }
+}
+
+/// A soft glow around a mask layer, so the tinted part reads as lit (an
+/// LED): the mask's coverage is blurred and added around it, and the core
+/// is made translucent so what's under it (a bright, untinted surface)
+/// shows through as a hot centre.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(default)]
+pub struct GlowDef {
+    pub layer: String,
+    /// Blur radius (Gaussian sigma) in window units.
+    pub radius: f64,
+    /// Alpha of the glow right next to the core.
+    pub strength: f64,
+    /// Alpha of the core itself.
+    pub core: f64,
+    /// How much the core fades toward its middle (0..1), so the surface
+    /// under it shows through as a hot centre. Matters for wide shapes.
+    pub hot: f64,
+}
+
+impl Default for GlowDef {
+    fn default() -> Self {
+        Self { layer: String::new(), radius: 1.5, strength: 0.6, core: 0.85, hot: 0.0 }
+    }
 }
 
 /// The camera looks down its local -Z axis. The image covers `window` on the
@@ -112,6 +239,9 @@ pub struct ObjectDef {
     /// Name of a scene `[[material]]` to use for every face.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub material: Option<String>,
+    /// The `[layers]` layer this object is drawn in.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
 }
 
 #[derive(Clone, Copy, Debug, Serialize, Deserialize)]
@@ -123,7 +253,15 @@ pub enum Scale {
 
 impl ObjectDef {
     pub fn new(mesh: impl Into<PathBuf>) -> Self {
-        Self { mesh: mesh.into(), transform: None, translate: None, rotate: None, scale: None, material: None }
+        Self {
+            mesh: mesh.into(),
+            transform: None,
+            translate: None,
+            rotate: None,
+            scale: None,
+            material: None,
+            layer: None,
+        }
     }
 
     /// Object-to-world matrix.
@@ -216,6 +354,18 @@ pub struct RenderSettings {
     pub background: [f64; 3],
     /// Checkerboard on the far plane instead of a flat background.
     pub checker_background: bool,
+    /// Leave the background out of the image: camera rays that miss
+    /// everything are transparent and PNGs get an alpha channel. Reflections
+    /// and refractions still see `background`.
+    pub transparent: bool,
+}
+
+impl RenderSettings {
+    /// Settings for a live preview, such as while moving the camera: one
+    /// sample per pixel and one shadow ray per light.
+    pub fn interactive(&self) -> Self {
+        Self { samples: 1, shadow_rays: 1, ..self.clone() }
+    }
 }
 
 impl Default for RenderSettings {
@@ -233,6 +383,7 @@ impl Default for RenderSettings {
             refractions: true,
             background: [0.0; 3],
             checker_background: false,
+            transparent: false,
         }
     }
 }
@@ -251,6 +402,8 @@ pub struct PhotonSettings {
     /// the caustic map. 0 takes caustics from the main photons instead.
     pub caustic_photons: u32,
     pub direct_lighting: DirectLighting,
+    /// How shading reads the maps.
+    pub lookup: Lookup,
     /// Maximum search radius of each map's estimate.
     pub radius: PhotonTriple,
     pub exposure: PhotonTriple,
@@ -277,6 +430,7 @@ impl Default for PhotonSettings {
             light_power: 1000.0,
             caustic_photons: 100_000,
             direct_lighting: DirectLighting::default(),
+            lookup: Lookup::default(),
             radius: PhotonTriple { direct: 1.0, indirect: 1.0, caustic: 1.0 },
             exposure: PhotonTriple { direct: 1.0, indirect: 1.0, caustic: 1.0 },
             gather: GatherCounts::default(),
@@ -288,6 +442,13 @@ impl Default for PhotonSettings {
 }
 
 impl PhotonSettings {
+    /// Settings for a live preview: precomputed lookups instead of density
+    /// estimates, and no final gathering. The photon maps themselves are
+    /// unchanged, so they can be shared with full renders.
+    pub fn interactive(&self) -> Self {
+        Self { lookup: Lookup::Precomputed, final_gather: 0, ..self.clone() }
+    }
+
     /// Whether maps built with `other` can be reused with these settings;
     /// the rest only affects how they are read.
     pub fn same_emission(&self, other: &Self) -> bool {
@@ -308,6 +469,19 @@ pub enum DirectLighting {
     /// The direct photon map's estimate, as the 2011 version did. Faster but
     /// blotchy.
     Map,
+}
+
+/// How shading reads the photon maps.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Lookup {
+    /// A density estimate from the nearest photons at every shading point.
+    #[default]
+    Density,
+    /// The nearest of the estimates made once at photon positions: much
+    /// faster, slightly blurrier. Final gathering, when on, still supplies
+    /// indirect light its own way.
+    Precomputed,
 }
 
 /// Photons gathered per estimate: the nearest this many within the map's
@@ -498,5 +672,55 @@ mod tests {
         assert!(matches!(file.objects[1].scale, Some(Scale::Uniform(0.5))));
         let m = file.materials[0].to_material();
         assert_eq!((m.transmissivity, m.reflectivity, m.ior), (0.9, 0.0, 1.5));
+    }
+
+    #[test]
+    fn parses_layers() {
+        let file: SceneFile = toml::from_str(
+            r#"
+            [camera]
+            eye = [0, 0, 5]
+            target = [0, 0, 0]
+            near = 1
+            far = 100
+            window = { left = -1, right = 1, bottom = -1, top = 1 }
+            [[object]]
+            mesh = "body.obj"
+            layer = "body"
+            [layers]
+            prefix = "knob-"
+            rotating = ["pointer"]
+            [[layers.variant]]
+            name = "pointer-hover"
+            from = "pointer"
+            exposure = 0.5
+            [layers.also]
+            pointer = ["accent"]
+            [[layers.shadow]]
+            casters = ["body"]
+            radius = 30
+            [[layers.shadow.light]]
+            position = [0, 0, 100]
+            [[layers.shadow]]
+            casters = ["pointer"]
+            receivers = ["body"]
+            into = "pointer"
+            [[layers.glow]]
+            layer = "accent"
+            radius = 2
+            "#,
+        )
+        .unwrap();
+        assert_eq!(file.objects[0].layer.as_deref(), Some("body"));
+        let layers = file.layers.unwrap();
+        assert_eq!((layers.prefix.as_str(), layers.suffix.as_str()), ("knob-", ""));
+        assert_eq!(layers.variants[0].exposure, 0.5);
+        assert_eq!(layers.also["pointer"], ["accent"]);
+        let shadow = &layers.shadows[0];
+        assert_eq!((shadow.name.as_str(), shadow.opacity, shadow.radius), ("shadow", 1.0, Some(30.0)));
+        assert_eq!(shadow.ground, [0.0, 0.0, -0.01]);
+        assert_eq!(shadow.lights.len(), 1);
+        assert_eq!((layers.shadows[1].receivers.len(), layers.shadows[1].into.as_deref()), (1, Some("pointer")));
+        assert_eq!((layers.glows[0].radius, layers.glows[0].core), (2.0, 0.85));
     }
 }
