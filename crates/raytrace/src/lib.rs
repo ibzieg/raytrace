@@ -8,6 +8,7 @@ pub mod legacy;
 pub mod light;
 pub mod material;
 pub mod mesh;
+pub mod meshgen;
 pub mod optics;
 pub mod photon;
 pub mod render;

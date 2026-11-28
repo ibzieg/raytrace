@@ -20,8 +20,11 @@
 //! at radius 24–27 left plain, pointer from about radius 6 to 21.
 
 use std::f64::consts::{FRAC_PI_2, TAU};
-use std::fmt::Write as _;
 use std::path::PathBuf;
+
+use raytrace::meshgen::{ObjWriter, number, parse_options, smoothstep, write_files};
+
+const SOURCE: &str = "crates/raytrace/examples/knob.rs";
 
 /// Knob shape; every length is in canvas pixels.
 #[derive(Clone, Debug)]
@@ -96,43 +99,40 @@ impl Default for Params {
 impl Params {
     fn parse(args: impl Iterator<Item = String>) -> Result<(PathBuf, Self), String> {
         let mut p = Self::default();
-        let mut dir = None;
-        let mut args = args.peekable();
-        while let Some(arg) = args.next() {
-            let Some(key) = arg.strip_prefix("--") else {
-                dir = Some(PathBuf::from(arg));
-                continue;
-            };
-            let value = args.next().ok_or_else(|| format!("--{key} needs a value"))?;
-            let num = || value.parse::<f64>().map_err(|e| format!("--{key} {value}: {e}"));
-            match key {
-                "name" => p.name = value.clone(),
-                "body-radius" => p.body_radius = num()?,
-                "height" => p.height = num()?,
-                "edge-round" => p.edge_round = num()?,
-                "dish" => p.dish = num()?,
-                "skirt-radius" => p.skirt_radius = num()?,
-                "skirt-height" => p.skirt_height = num()?,
-                "flutes" => p.flutes = num()? as usize,
-                "flute-depth" => p.flute_depth = num()?,
-                "pointer-inner" => p.pointer_inner = num()?,
-                "pointer-outer" => p.pointer_outer = num()?,
-                "pointer-width" => p.pointer_width = num()?,
-                "pointer-raise" => p.pointer_raise = num()?,
-                "accent-tip" => p.accent_tip = num()?,
-                "ring-inner" => p.ring_inner = num()?,
-                "ring-outer" => p.ring_outer = num()?,
-                "bezel-height" => p.bezel_height = num()?,
-                "bezel-wall" => p.bezel_wall = num()?,
-                "bezel-outer" => p.bezel_outer = num()?,
-                "top-rings" => p.top_rings = num()? as usize,
-                "top-ring-depth" => p.top_ring_depth = num()?,
-                "segments" => p.segments = num()? as usize,
-                _ => return Err(format!("unknown option --{key}")),
-            }
-        }
+        let dir = parse_options(args, |key, value| p.set(key, value))?;
         p.check()?;
-        Ok((dir.unwrap_or_else(|| PathBuf::from(".")), p))
+        Ok((dir, p))
+    }
+
+    fn set(&mut self, key: &str, value: &str) -> Result<(), String> {
+        let num = || number(key, value);
+        let p = self;
+        match key {
+            "name" => p.name = value.to_string(),
+            "body-radius" => p.body_radius = num()?,
+            "height" => p.height = num()?,
+            "edge-round" => p.edge_round = num()?,
+            "dish" => p.dish = num()?,
+            "skirt-radius" => p.skirt_radius = num()?,
+            "skirt-height" => p.skirt_height = num()?,
+            "flutes" => p.flutes = num()? as usize,
+            "flute-depth" => p.flute_depth = num()?,
+            "pointer-inner" => p.pointer_inner = num()?,
+            "pointer-outer" => p.pointer_outer = num()?,
+            "pointer-width" => p.pointer_width = num()?,
+            "pointer-raise" => p.pointer_raise = num()?,
+            "accent-tip" => p.accent_tip = num()?,
+            "ring-inner" => p.ring_inner = num()?,
+            "ring-outer" => p.ring_outer = num()?,
+            "bezel-height" => p.bezel_height = num()?,
+            "bezel-wall" => p.bezel_wall = num()?,
+            "bezel-outer" => p.bezel_outer = num()?,
+            "top-rings" => p.top_rings = num()? as usize,
+            "top-ring-depth" => p.top_ring_depth = num()?,
+            "segments" => p.segments = num()? as usize,
+            _ => return Err(format!("unknown option --{key}")),
+        }
+        Ok(())
     }
 
     fn check(&self) -> Result<(), String> {
@@ -152,6 +152,14 @@ impl Params {
         }
         if self.segments < 16 {
             return Err("--segments must be at least 16".into());
+        }
+        if self.bezel_height > 0.0 {
+            if !(self.ring_outer < self.bezel_wall && self.bezel_wall < self.bezel_outer) {
+                return Err("the bezel needs ring-outer < bezel-wall < bezel-outer".into());
+            }
+            if self.bezel_outer > 30.0 {
+                eprintln!("warning: the bezel reaches radius {}, past the spec's 30", self.bezel_outer);
+            }
         }
         Ok(())
     }
@@ -244,68 +252,11 @@ fn flute_scale(p: &Params, theta: f64, w: f64, r: f64) -> f64 {
     1.0 - w * p.flute_depth * groove / r
 }
 
-/// OBJ text being assembled, with 1-based vertex numbering.
-struct Obj {
-    text: String,
-    vertices: usize,
-}
-
-impl Obj {
-    fn new(header: &str, mtllib: &str, material: &str) -> Self {
-        let mut text = String::new();
-        writeln!(text, "# {header}, generated by crates/raytrace/examples/knob.rs").unwrap();
-        writeln!(text, "mtllib {mtllib}\nusemtl {material}").unwrap();
-        Self { text, vertices: 0 }
-    }
-
-    fn usemtl(&mut self, material: &str) {
-        writeln!(self.text, "usemtl {material}").unwrap();
-    }
-
-    /// Lathes `profile` ((r, z) pairs, running outward) around Z into an
-    /// open surface facing up and out.
-    fn lathe(&mut self, profile: &[(f64, f64)], segments: usize) {
-        let rings: Vec<Vec<usize>> = profile
-            .iter()
-            .map(|&(r, z)| {
-                (0..segments)
-                    .map(|j| {
-                        let a = TAU * j as f64 / segments as f64;
-                        self.vertex(r * a.cos(), r * a.sin(), z)
-                    })
-                    .collect()
-            })
-            .collect();
-        for w in rings.windows(2) {
-            for j in 0..segments {
-                let k = (j + 1) % segments;
-                self.quad(w[0][j], w[1][j], w[1][k], w[0][k]);
-            }
-        }
-    }
-
-    fn vertex(&mut self, x: f64, y: f64, z: f64) -> usize {
-        writeln!(self.text, "v {x:.5} {y:.5} {z:.5}").unwrap();
-        self.vertices += 1;
-        self.vertices
-    }
-
-    fn tri(&mut self, a: usize, b: usize, c: usize) {
-        writeln!(self.text, "f {a} {b} {c}").unwrap();
-    }
-
-    /// Quad a-b-c-d, counter-clockwise seen from its front.
-    fn quad(&mut self, a: usize, b: usize, c: usize, d: usize) {
-        self.tri(a, b, c);
-        self.tri(a, c, d);
-    }
-}
-
 /// Lathes `profile` around Z. Profile points run outward and downward, so
 /// with angle increasing counter-clockwise (seen from +Z) the faces below
 /// face outward.
 fn body(p: &Params, profile: &[ProfilePoint], mtllib: &str) -> String {
-    let mut obj = Obj::new("Knob body", mtllib, &format!("{}_body", p.name));
+    let mut obj = ObjWriter::new("Knob body", SOURCE, mtllib, &format!("{}_body", p.name));
     let seg = p.segments;
     let theta = |j: usize| TAU * j as f64 / seg as f64;
     let centre = obj.vertex(0.0, 0.0, profile[0].z);
@@ -321,17 +272,7 @@ fn body(p: &Params, profile: &[ProfilePoint], mtllib: &str) -> String {
                 .collect()
         })
         .collect();
-    for j in 0..seg {
-        let k = (j + 1) % seg;
-        obj.tri(centre, rings[0][j], rings[0][k]);
-    }
-    for w in rings.windows(2) {
-        let (inner, outer) = (&w[0], &w[1]);
-        for j in 0..seg {
-            let k = (j + 1) % seg;
-            obj.quad(inner[j], outer[j], outer[k], inner[k]);
-        }
-    }
+    obj.connect_rings(Some(centre), &rings);
     // Close the base so the body is a solid.
     let last = rings.last().unwrap();
     let base = obj.vertex(0.0, 0.0, 0.0);
@@ -339,7 +280,7 @@ fn body(p: &Params, profile: &[ProfilePoint], mtllib: &str) -> String {
         let k = (j + 1) % seg;
         obj.tri(base, last[k], last[j]);
     }
-    obj.text
+    obj.finish()
 }
 
 /// The profile at radius `r` along its arc length: (height, outward normal
@@ -406,13 +347,13 @@ fn pointer_and_accent(p: &Params, profile: &[ProfilePoint], mtllib: &str) -> (St
 
 /// A raised strip along +Y over the profile from arc length `s0` to `s1`.
 fn strip(p: &Params, path: &ProfilePath, s0: f64, s1: f64, header: &str, mtllib: &str, part: &str) -> String {
-    let mut obj = Obj::new(header, mtllib, &format!("{}_{part}", p.name));
+    let mut obj = ObjWriter::new(header, SOURCE, mtllib, &format!("{}_{part}", p.name));
     let along = ((s1 - s0) * 6.0).ceil().max(4.0) as usize;
     let across = 6;
     let half = p.pointer_width * 0.5;
     // Vertices of the strip at offset `off` from the surface (top: +raise,
     // the buried bottom edge of the side walls: -raise).
-    let strip = |off: f64, obj: &mut Obj| -> Vec<Vec<usize>> {
+    let strip = |off: f64, obj: &mut ObjWriter| -> Vec<Vec<usize>> {
         (0..=along)
             .map(|i| {
                 let (r, z, nr, nz) = path.at(s0 + (s1 - s0) * i as f64 / along as f64);
@@ -445,21 +386,17 @@ fn strip(p: &Params, path: &ProfilePath, s0: f64, s1: f64, header: &str, mtllib:
         obj.quad(top[0][k], low[0][k], low[0][k + 1], top[0][k + 1]);
         obj.quad(top[along][k], top[along][k + 1], low[along][k + 1], low[along][k]);
     }
-    obj.text
+    obj.finish()
 }
 
 /// The value ring's dark floor at z = 0 and, with a bezel, the moat's wall
 /// rising to a rounded lip and falling back outside it. The floor reaches in
 /// under the knob's skirt so the knob's shadow has somewhere to fall.
 fn ring(p: &Params, mtllib: &str) -> String {
-    let mut obj = Obj::new("Value ring", mtllib, &format!("{}_ring", p.name));
-    let smooth = |t: f64| {
-        let t = t.clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
+    let mut obj = ObjWriter::new("Value ring", SOURCE, mtllib, &format!("{}_ring", p.name));
     if p.bezel_height <= 0.0 {
         obj.lathe(&[(p.ring_inner, 0.0), (p.ring_outer, 0.0)], p.segments);
-        return obj.text;
+        return obj.finish();
     }
     let inner = p.ring_inner.min(p.skirt_radius.max(p.body_radius) - 2.0);
     obj.lathe(&[(inner, 0.0), (p.ring_outer, 0.0)], p.segments);
@@ -471,20 +408,22 @@ fn ring(p: &Params, mtllib: &str) -> String {
     // Wall: concave at the floor, convex at the top.
     for i in 0..=n {
         let t = i as f64 / n as f64;
-        profile.push((p.ring_outer + (p.bezel_wall - p.ring_outer) * t, h * smooth(t)));
+        profile.push((p.ring_outer + (p.bezel_wall - p.ring_outer) * t, h * smoothstep(t)));
     }
     profile.push((lip_end, h));
     // Outer edge rolling back down to the panel.
     for i in 1..=n {
         let t = i as f64 / n as f64;
-        profile.push((lip_end + (p.bezel_outer - lip_end) * t, h * (1.0 - smooth(t))));
+        profile.push((lip_end + (p.bezel_outer - lip_end) * t, h * (1.0 - smoothstep(t))));
     }
     obj.lathe(&profile, p.segments);
-    obj.text
+    obj.finish()
 }
 
-/// Neutral chrome from the spec's palette: `sliderTrackEmpty` (#1B2122)
-/// for the body, `sliderThumb` (#C2D1D6) for the pointer, as linear sRGB.
+/// Neutral chrome in the spec palette's blue-grey hue, as linear sRGB: a dark
+/// grey body (about #3A4246 where lit), the bezel a step lighter, the value
+/// ring's floor near black so the accent arc reads on it, and
+/// `sliderThumb` (#C2D1D6) for the pointer.
 /// The accent tip glows (a high ambient term) so a translucent accent mask
 /// over it reads as a lit LED. Scene materials override these.
 fn mtl(p: &Params) -> String {
@@ -492,8 +431,8 @@ fn mtl(p: &Params) -> String {
     format!(
         "# Knob materials, generated by crates/raytrace/examples/knob.rs
 newmtl {n}_body
-Ka 0.004 0.005 0.006
-Kd 0.011 0.015 0.016
+Ka 0.008 0.010 0.011
+Kd 0.045 0.058 0.064
 Ks 0.35 0.38 0.40
 Ns 40
 Ir 0.06
@@ -520,8 +459,8 @@ Ns 10
 Ir 0.0
 
 newmtl {n}_bezel
-Ka 0.006 0.007 0.008
-Kd 0.035 0.045 0.05
+Ka 0.010 0.012 0.013
+Kd 0.07 0.085 0.092
 Ks 0.3 0.32 0.34
 Ns 30
 Ir 0.04
@@ -551,12 +490,8 @@ fn main() {
     if p.ring_outer > p.ring_inner {
         files.push((format!("{}_ring.obj", p.name), ring(&p, &mtllib)));
     }
-    for (name, text) in files {
-        let path = dir.join(&name);
-        if let Err(e) = std::fs::write(&path, text) {
-            eprintln!("error: writing {}: {e}", path.display());
-            std::process::exit(1);
-        }
-        println!("wrote {}", path.display());
+    if let Err(e) = write_files(&dir, &files) {
+        eprintln!("error: {e}");
+        std::process::exit(1);
     }
 }

@@ -304,9 +304,11 @@ size = [30.0, 30.0]
 normal = [0.0, -0.707, -0.707]
 ```
 
-Each layer is rendered with the other layers' objects held out (they block
-the view but leave the pixel transparent), so the layers stacked add up to
-the whole render. Fixed layers leave the rotating layers out of the scene
+Layers stack in the order objects first name them. Each is rendered with
+the layers below it held out (they block the view but leave the pixel
+transparent) and the layers above it hidden from the camera (but still
+casting shadows), so it's complete underneath them and drawing the layers in
+order gives back the whole render without seams at their edges. Fixed layers leave the rotating layers out of the scene
 entirely, so no pointer shadow is baked into a body that doesn't turn. A
 rotating part's shadow on a fixed one is merged into the rotating layer
 instead; the knob lights it evenly from four sides so the soft halo looks
