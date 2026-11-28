@@ -225,127 +225,214 @@ fn rounded_rect_coverage(dx: f64, dy: f64, hw: f64, hh: f64, r: f64) -> f32 {
     (0.5 - outside).clamp(0.0, 1.0) as f32
 }
 
-/// Writes `preview.png` in `dir` from the knob and slider PNGs found there.
+/// Writes `preview.png` in `dir` from the knob, slider and toggle PNGs
+/// found there.
 pub fn write(dir: &Path) -> Result<()> {
-    let file = |stem: &str| dir.join(format!("{stem}@4x.png"));
-    let mut knob = Vec::new();
-    for (stem, rotates, mask) in KNOB_LAYERS {
-        if let Some(plane) = Plane::load(&file(&format!("knob-{stem}")), KNOB_PX, KNOB_PX, mask)? {
-            knob.push((stem, rotates, mask, plane));
-        }
-    }
-    let thumb = Plane::load(&file("slider-thumb"), THUMB.0, THUMB.1, false)?;
-    let thumb_accent = Plane::load(&file("slider-thumb-accent"), THUMB.0, THUMB.1, true)?;
-    let toggle_off = Plane::load(&file("toggle-off"), TOGGLE, TOGGLE, false)?;
-    let toggle_on = Plane::load(&file("toggle-on"), TOGGLE, TOGGLE, false)?;
-    let toggle_accent = Plane::load(&file("toggle-on-accent"), TOGGLE, TOGGLE, true)?;
-    if knob.is_empty() && thumb.is_none() && toggle_off.is_none() {
+    let graphics = Graphics::load(dir)?;
+    if graphics.is_empty() {
         bail!("no knob-*@4x.png, slider-thumb@4x.png or toggle-off@4x.png in {}", dir.display());
     }
+    let path = dir.join("preview.png");
+    save(&compose(&graphics), &path)?;
+    eprintln!("wrote {}", path.display());
+    Ok(())
+}
 
+/// One knob layer at preview size.
+struct KnobLayer {
+    stem: &'static str,
+    rotates: bool,
+    mask: bool,
+    plane: Plane,
+}
+
+/// The graphics found in a style folder, at preview size.
+#[derive(Default)]
+struct Graphics {
+    knob: Vec<KnobLayer>,
+    thumb: Option<Plane>,
+    thumb_accent: Option<Plane>,
+    toggle_off: Option<Plane>,
+    toggle_on: Option<Plane>,
+    toggle_accent: Option<Plane>,
+}
+
+impl Graphics {
+    fn load(dir: &Path) -> Result<Self> {
+        let file = |stem: &str| dir.join(format!("{stem}@4x.png"));
+        let mut knob = Vec::new();
+        for (stem, rotates, mask) in KNOB_LAYERS {
+            if let Some(plane) = Plane::load(&file(&format!("knob-{stem}")), KNOB_PX, KNOB_PX, mask)? {
+                knob.push(KnobLayer { stem, rotates, mask, plane });
+            }
+        }
+        Ok(Self {
+            knob,
+            thumb: Plane::load(&file("slider-thumb"), THUMB.0, THUMB.1, false)?,
+            thumb_accent: Plane::load(&file("slider-thumb-accent"), THUMB.0, THUMB.1, true)?,
+            toggle_off: Plane::load(&file("toggle-off"), TOGGLE, TOGGLE, false)?,
+            toggle_on: Plane::load(&file("toggle-on"), TOGGLE, TOGGLE, false)?,
+            toggle_accent: Plane::load(&file("toggle-on-accent"), TOGGLE, TOGGLE, true)?,
+        })
+    }
+
+    fn is_empty(&self) -> bool {
+        self.knob.is_empty() && self.thumb.is_none() && self.toggle_off.is_none()
+    }
+}
+
+/// The sheet: a row of cells per background for each kind of control found,
+/// knobs, then sliders, then toggles.
+fn compose(graphics: &Graphics) -> Sheet {
     let backgrounds = [GRID_BACKGROUND, GRID_FOREGROUND];
-    let knob_rows = if knob.is_empty() { 0 } else { backgrounds.len() };
-    let slider_rows = if thumb.is_some() { backgrounds.len() } else { 0 };
+    let toggles = graphics.toggle_off.as_ref().zip(graphics.toggle_on.as_ref());
+    let row_heights = [
+        if graphics.knob.is_empty() { 0 } else { CELL },
+        graphics.thumb.as_ref().map_or(0, |_| SLIDER_CELL_HEIGHT),
+        toggles.map_or(0, |_| TOGGLE_CELL_HEIGHT),
+    ];
     let w = VALUES.len() * CELL;
-    let toggle_rows = if toggle_off.is_some() && toggle_on.is_some() { backgrounds.len() } else { 0 };
-    let h = knob_rows * CELL + slider_rows * SLIDER_CELL_HEIGHT + toggle_rows * TOGGLE_CELL_HEIGHT;
+    let h = row_heights.iter().sum::<usize>() * backgrounds.len();
     let mut sheet = Sheet { w, h, px: vec![[0.0; 3]; w * h] };
 
-    let has_ring = knob.iter().any(|(stem, ..)| *stem == "ring");
-    let arc_after = if has_ring { "ring" } else { "shadow" };
-    let k = KNOB_PX as f64 / KNOB_CANVAS;
-    let (arc_radius, arc_width) = (25.5 * k, 3.5 * k);
-
-    for (row, &bg) in backgrounds.iter().enumerate().take(knob_rows) {
+    let mut top = 0;
+    for (row, &bg) in backgrounds.iter().enumerate().filter(|_| !graphics.knob.is_empty()) {
         for (col, &(value, bipolar)) in VALUES.iter().enumerate() {
-            let (x0, y0) = (col * CELL, row * CELL);
-            sheet.fill(x0, y0, CELL, CELL, bg);
-            let accent = ACCENTS[col % ACCENTS.len()];
-            let angle = -144.0 + 288.0 * value;
-            let (from, to) = if bipolar { (angle.min(0.0), angle.max(0.0)) } else { (-144.0, angle) };
-            let (cx, cy) = (x0 as f64 + CELL as f64 * 0.5, y0 as f64 + CELL as f64 * 0.5);
-            let reach = arc_radius + arc_width;
-            let draw_arc = |sheet: &mut Sheet| {
-                if !has_ring {
-                    sheet.shape(cx, cy, reach, TRACK_EMPTY, |dx, dy| {
-                        arc_coverage(dx, dy, arc_radius, arc_width, -144.0, 144.0)
-                    });
-                }
-                sheet.shape(cx, cy, reach, accent, |dx, dy| arc_coverage(dx, dy, arc_radius, arc_width, from, to));
-            };
-            if !knob.iter().any(|(stem, ..)| *stem == arc_after) {
-                draw_arc(&mut sheet);
-            }
-            for (stem, rotates, mask, plane) in &knob {
-                let turn = if *rotates { angle } else { 0.0 };
-                sheet.draw(plane, cx, cy, turn, mask.then_some(accent));
-                if *stem == arc_after {
-                    draw_arc(&mut sheet);
-                }
-            }
+            let cell = Cell { x0: col * CELL, y0: top + row * CELL, height: CELL, bg };
+            draw_knob_cell(&mut sheet, &cell, &graphics.knob, value, bipolar, accent_for(col));
         }
     }
-
-    // Sliders as zi::LookAndFeel::drawLinearSlider draws them: a 4 px track,
-    // the accent fill from the bottom up to the thumb, the thumb centred on
-    // the value.
-    if let Some(thumb) = &thumb {
-        let top = knob_rows * CELL;
+    top += row_heights[0] * backgrounds.len();
+    if let Some(thumb) = &graphics.thumb {
         for (row, &bg) in backgrounds.iter().enumerate() {
             for (col, &(value, _)) in VALUES.iter().enumerate() {
-                let (x0, y0) = (col * CELL, top + row * SLIDER_CELL_HEIGHT);
-                sheet.fill(x0, y0, CELL, SLIDER_CELL_HEIGHT, bg);
-                let accent = ACCENTS[col % ACCENTS.len()];
-                let cx = x0 as f64 + CELL as f64 * 0.5;
-                let (track_top, track_bottom) = (y0 as f64 + 20.0, y0 as f64 + 20.0 + TRACK_LENGTH);
-                let half_width = 2.0 * SCALE;
-                let pos = track_bottom - value * TRACK_LENGTH;
-                let mid = (track_top + track_bottom) * 0.5;
-                sheet.shape(cx, mid, TRACK_LENGTH * 0.5 + 2.0, TRACK_EMPTY, |dx, dy| {
-                    rounded_rect_coverage(dx, dy, half_width, TRACK_LENGTH * 0.5, 2.0 * SCALE)
-                });
-                let fill_mid = (pos + track_bottom) * 0.5;
-                let fill_half = (track_bottom - pos) * 0.5;
-                if fill_half > 0.0 {
-                    sheet.shape(cx, fill_mid, fill_half + 2.0, accent, |dx, dy| {
-                        rounded_rect_coverage(dx, dy, half_width, fill_half, (2.0 * SCALE).min(fill_half))
-                    });
-                }
-                sheet.draw(thumb, cx, pos, 0.0, None);
-                if let Some(mask) = &thumb_accent {
-                    sheet.draw(mask, cx, pos, 0.0, Some(accent));
-                }
+                let cell = Cell { x0: col * CELL, y0: top + row * SLIDER_CELL_HEIGHT, height: SLIDER_CELL_HEIGHT, bg };
+                draw_slider_cell(&mut sheet, &cell, thumb, graphics.thumb_accent.as_ref(), value, accent_for(col));
             }
         }
     }
-
-    // Toggles, alternating off and on, the lit ones tinted.
-    if let (Some(off), Some(on)) = (&toggle_off, &toggle_on) {
-        let top = knob_rows * CELL + slider_rows * SLIDER_CELL_HEIGHT;
+    top += row_heights[1] * backgrounds.len();
+    if let Some((off, on)) = toggles {
         for (row, &bg) in backgrounds.iter().enumerate() {
             for (col, &lit) in TOGGLE_ON.iter().enumerate() {
-                let (x0, y0) = (col * CELL, top + row * TOGGLE_CELL_HEIGHT);
-                sheet.fill(x0, y0, CELL, TOGGLE_CELL_HEIGHT, bg);
-                let (cx, cy) = (x0 as f64 + CELL as f64 * 0.5, y0 as f64 + TOGGLE_CELL_HEIGHT as f64 * 0.5);
-                if !lit {
-                    sheet.draw(off, cx, cy, 0.0, None);
-                    continue;
-                }
-                sheet.draw(on, cx, cy, 0.0, None);
-                if let Some(mask) = &toggle_accent {
-                    sheet.draw(mask, cx, cy, 0.0, Some(ACCENTS[col % ACCENTS.len()]));
+                let cell = Cell { x0: col * CELL, y0: top + row * TOGGLE_CELL_HEIGHT, height: TOGGLE_CELL_HEIGHT, bg };
+                if lit {
+                    draw_toggle_cell(&mut sheet, &cell, on, graphics.toggle_accent.as_ref(), Some(accent_for(col)));
+                } else {
+                    draw_toggle_cell(&mut sheet, &cell, off, None, None);
                 }
             }
         }
     }
+    sheet
+}
 
-    let path = dir.join("preview.png");
-    let img = image::RgbImage::from_fn(w as u32, h as u32, |x, y| {
-        let c = sheet.px[y as usize * w + x as usize];
+fn accent_for(col: usize) -> [f32; 3] {
+    ACCENTS[col % ACCENTS.len()]
+}
+
+/// A cell of the sheet: its top-left corner, height (all are `CELL` wide)
+/// and background.
+struct Cell {
+    x0: usize,
+    y0: usize,
+    height: usize,
+    bg: [f32; 3],
+}
+
+impl Cell {
+    fn centre(&self) -> (f64, f64) {
+        (self.x0 as f64 + CELL as f64 * 0.5, self.y0 as f64 + self.height as f64 * 0.5)
+    }
+
+    fn fill(&self, sheet: &mut Sheet) {
+        sheet.fill(self.x0, self.y0, CELL, self.height, self.bg);
+    }
+}
+
+/// A knob at `value`, as `drawImageKnob` draws it: the layers in order with
+/// the value arc after the ring (or under everything but the shadow if
+/// there's no ring, with a code-drawn empty track).
+fn draw_knob_cell(sheet: &mut Sheet, cell: &Cell, layers: &[KnobLayer], value: f64, bipolar: bool, accent: [f32; 3]) {
+    cell.fill(sheet);
+    let (cx, cy) = cell.centre();
+    let angle = -144.0 + 288.0 * value;
+    let (from, to) = if bipolar { (angle.min(0.0), angle.max(0.0)) } else { (-144.0, angle) };
+    let has_ring = layers.iter().any(|l| l.stem == "ring");
+    let arc_after = if has_ring { "ring" } else { "shadow" };
+    let arc = |sheet: &mut Sheet| draw_value_arc(sheet, (cx, cy), (from, to), accent, !has_ring);
+    if !layers.iter().any(|l| l.stem == arc_after) {
+        arc(sheet);
+    }
+    for layer in layers {
+        let turn = if layer.rotates { angle } else { 0.0 };
+        sheet.draw(&layer.plane, cx, cy, turn, layer.mask.then_some(accent));
+        if layer.stem == arc_after {
+            arc(sheet);
+        }
+    }
+}
+
+/// The value arc at radius 25.5 of the knob canvas, 3.5 wide, round capped,
+/// from `sweep.0` to `sweep.1` degrees; over an empty track if `with_track`.
+fn draw_value_arc(sheet: &mut Sheet, (cx, cy): (f64, f64), sweep: (f64, f64), accent: [f32; 3], with_track: bool) {
+    let k = KNOB_PX as f64 / KNOB_CANVAS;
+    let (radius, width) = (25.5 * k, 3.5 * k);
+    let reach = radius + width;
+    if with_track {
+        sheet.shape(cx, cy, reach, TRACK_EMPTY, |dx, dy| arc_coverage(dx, dy, radius, width, -144.0, 144.0));
+    }
+    sheet.shape(cx, cy, reach, accent, |dx, dy| arc_coverage(dx, dy, radius, width, sweep.0, sweep.1));
+}
+
+/// A vertical slider at `value`, as `drawLinearSlider` draws it: a 4 px
+/// track, the accent fill from the bottom up to the thumb, the thumb centred
+/// on the value.
+fn draw_slider_cell(
+    sheet: &mut Sheet,
+    cell: &Cell,
+    thumb: &Plane,
+    thumb_accent: Option<&Plane>,
+    value: f64,
+    accent: [f32; 3],
+) {
+    cell.fill(sheet);
+    let (cx, _) = cell.centre();
+    let (track_top, track_bottom) = (cell.y0 as f64 + 20.0, cell.y0 as f64 + 20.0 + TRACK_LENGTH);
+    let half_width = 2.0 * SCALE;
+    let pos = track_bottom - value * TRACK_LENGTH;
+    let mid = (track_top + track_bottom) * 0.5;
+    sheet.shape(cx, mid, TRACK_LENGTH * 0.5 + 2.0, TRACK_EMPTY, |dx, dy| {
+        rounded_rect_coverage(dx, dy, half_width, TRACK_LENGTH * 0.5, 2.0 * SCALE)
+    });
+    let (fill_mid, fill_half) = ((pos + track_bottom) * 0.5, (track_bottom - pos) * 0.5);
+    if fill_half > 0.0 {
+        sheet.shape(cx, fill_mid, fill_half + 2.0, accent, |dx, dy| {
+            rounded_rect_coverage(dx, dy, half_width, fill_half, (2.0 * SCALE).min(fill_half))
+        });
+    }
+    sheet.draw(thumb, cx, pos, 0.0, None);
+    if let Some(mask) = thumb_accent {
+        sheet.draw(mask, cx, pos, 0.0, Some(accent));
+    }
+}
+
+/// A toggle in one state, with its accent mask tinted when there is one.
+fn draw_toggle_cell(sheet: &mut Sheet, cell: &Cell, plane: &Plane, mask: Option<&Plane>, accent: Option<[f32; 3]>) {
+    cell.fill(sheet);
+    let (cx, cy) = cell.centre();
+    sheet.draw(plane, cx, cy, 0.0, None);
+    if let (Some(mask), Some(accent)) = (mask, accent) {
+        sheet.draw(mask, cx, cy, 0.0, Some(accent));
+    }
+}
+
+fn save(sheet: &Sheet, path: &Path) -> Result<()> {
+    let img = image::RgbImage::from_fn(sheet.w as u32, sheet.h as u32, |x, y| {
+        let c = sheet.px[y as usize * sheet.w + x as usize];
         image::Rgb(c.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u8))
     });
-    img.save(&path)?;
-    eprintln!("wrote {}", path.display());
+    img.save(path).with_context(|| format!("writing {}", path.display()))?;
     Ok(())
 }
 
@@ -371,6 +458,39 @@ mod tests {
         // Clockwise: +90° is 3 o'clock.
         assert_eq!(arc_coverage(25.5, 0.0, 25.5, 3.5, 0.0, 100.0), 1.0);
         assert_eq!(arc_coverage(-25.5, 0.0, 25.5, 3.5, 0.0, 100.0), 0.0);
+    }
+
+    /// An opaque white square plane.
+    fn white(size: usize) -> Plane {
+        Plane { w: size, h: size, px: vec![[1.0; 4]; size * size] }
+    }
+
+    #[test]
+    fn sheet_has_rows_only_for_the_controls_found() {
+        let toggles =
+            Graphics { toggle_off: Some(white(TOGGLE)), toggle_on: Some(white(TOGGLE)), ..Graphics::default() };
+        let sheet = compose(&toggles);
+        assert_eq!((sheet.w, sheet.h), (VALUES.len() * CELL, 2 * TOGGLE_CELL_HEIGHT));
+        // A toggle is drawn in the middle of the first cell, background around it.
+        assert_eq!(sheet.px[(TOGGLE_CELL_HEIGHT / 2) * sheet.w + CELL / 2], [1.0; 3]);
+        assert_eq!(sheet.px[0], GRID_BACKGROUND);
+        assert_eq!(sheet.px[(TOGGLE_CELL_HEIGHT + 1) * sheet.w], GRID_FOREGROUND);
+        assert!(Graphics::default().is_empty());
+    }
+
+    #[test]
+    fn lit_toggles_are_tinted() {
+        let toggles = Graphics {
+            toggle_off: Some(white(TOGGLE)),
+            toggle_on: Some(white(TOGGLE)),
+            toggle_accent: Some(white(TOGGLE)),
+            ..Graphics::default()
+        };
+        let sheet = compose(&toggles);
+        let centre = |col: usize| sheet.px[(TOGGLE_CELL_HEIGHT / 2) * sheet.w + col * CELL + CELL / 2];
+        // Column 0 is off (untinted), column 1 is on (tinted with its accent).
+        assert_eq!(centre(0), [1.0; 3]);
+        assert_eq!(centre(1), accent_for(1));
     }
 
     #[test]

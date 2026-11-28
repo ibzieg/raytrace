@@ -41,10 +41,12 @@ pub struct SceneFile {
 /// UI graphics that code stacks and turns (such as a knob whose pointer
 /// rotates over a fixed body). Objects join a layer with `layer = "name"`.
 ///
-/// Each layer is rendered with the other layers' objects held out, so the
-/// layers stacked in scene order add up to the whole render. Fixed layers
-/// leave the rotating layers' objects out of the scene entirely, so nothing
-/// of them (such as their shadows) is baked into what doesn't turn.
+/// Layers stack in the order objects first name them, bottom first. Each is
+/// rendered with the layers below it held out and the layers above it
+/// hidden from the camera (but still casting shadows), so drawing them in
+/// order gives back the whole render. Fixed layers leave the rotating
+/// layers' objects out of the scene entirely, so nothing of them (such as
+/// their shadows) is baked into what doesn't turn.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct LayersDef {
