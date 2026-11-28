@@ -69,6 +69,7 @@ pub fn convert(xml: &str, mesh_dir: &Path) -> Result<SceneFile> {
         materials: Vec::new(),
         render: RenderSettings::default(),
         photon: PhotonSettings::default(),
+        layers: None,
     })
 }
 

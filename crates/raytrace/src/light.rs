@@ -40,8 +40,8 @@ pub struct LightSample {
     pub point: DVec3,
     /// Surface normal there; None for a point light.
     pub normal: Option<DVec3>,
-    /// Share of the light's surface this sample stands for, relative to
-    /// sampling all of it (1/2 when only the near half of a sphere is used).
+    /// Corrects for how the sample was picked, relative to picking points
+    /// evenly over the whole surface.
     pub weight: f64,
 }
 
@@ -78,32 +78,55 @@ impl Light {
         }
     }
 
-    /// The point for (u, v) in [0, 1)². For a sphere, `toward` picks the half
-    /// facing that point; None samples the whole sphere.
+    /// The point for (u, v) in [0, 1)². For a sphere seen from `toward`,
+    /// only the part visible from there is sampled; None samples the whole
+    /// surface evenly.
     pub fn sample(&self, u: f64, v: f64, toward: Option<DVec3>) -> LightSample {
         match self.shape {
             LightShape::Point => LightSample { point: self.position, normal: None, weight: 1.0 },
-            LightShape::Sphere { radius } => {
-                let (z, weight) = if toward.is_some() { (u, 0.5) } else { (1.0 - 2.0 * u, 1.0) };
-                let r = (1.0 - z * z).max(0.0).sqrt();
-                let (sin, cos) = (TAU * v).sin_cos();
-                let local = DVec3::new(r * cos, r * sin, z);
-                let normal = match toward {
-                    Some(p) => {
-                        let axis = (p - self.position).normalize_or(DVec3::Z);
-                        let (t, b) = axis.any_orthonormal_pair();
-                        t * local.x + b * local.y + axis * local.z
-                    }
-                    None => local,
-                };
-                LightSample { point: self.position + normal * radius, normal: Some(normal), weight }
-            }
+            LightShape::Sphere { radius } => match toward {
+                Some(p) if p.distance(self.position) > radius => self.sample_sphere_cone(radius, p, u, v),
+                _ => {
+                    let z = 1.0 - 2.0 * u;
+                    let r = (1.0 - z * z).max(0.0).sqrt();
+                    let (sin, cos) = (TAU * v).sin_cos();
+                    let normal = DVec3::new(r * cos, r * sin, z);
+                    LightSample { point: self.position + normal * radius, normal: Some(normal), weight: 1.0 }
+                }
+            },
             LightShape::Rect { half_u, half_v, normal } => LightSample {
                 point: self.position + half_u * (2.0 * u - 1.0) + half_v * (2.0 * v - 1.0),
                 normal: Some(normal),
                 weight: 1.0,
             },
         }
+    }
+
+    /// A point on a sphere light picked by direction, evenly over the cone the
+    /// sphere fills as seen from `p`. Every unshadowed sample then brings
+    /// nearly the same light, so a few give smooth shading, where picking
+    /// points on the surface would give noise from the dim edges.
+    fn sample_sphere_cone(&self, radius: f64, p: DVec3, u: f64, v: f64) -> LightSample {
+        let to_center = self.position - p;
+        let d = to_center.length();
+        let axis = to_center / d;
+        let cos_max = (1.0 - (radius / d).powi(2)).max(0.0).sqrt();
+        let cos_t = 1.0 - u * (1.0 - cos_max);
+        let sin_t = (1.0 - cos_t * cos_t).max(0.0).sqrt();
+        let (sin, cos) = (TAU * v).sin_cos();
+        let (t, b) = axis.any_orthonormal_pair();
+        let dir = t * (sin_t * cos) + b * (sin_t * sin) + axis * cos_t;
+        // Where the direction meets the near side of the sphere.
+        let along = dir.dot(to_center);
+        let dist = along - (along * along - (d * d - radius * radius)).max(0.0).sqrt();
+        let point = p + dir * dist;
+        let normal = (point - self.position) / radius;
+        // Turns emission() into radiance times the cone's solid angle, the
+        // estimate for this way of sampling.
+        let solid_angle = TAU * (1.0 - cos_max);
+        let cos_surface = normal.dot(-dir).max(1e-9);
+        let weight = solid_angle * dist * dist / (self.area() * cos_surface);
+        LightSample { point, normal: Some(normal), weight }
     }
 
     /// Emission per unit power per steradian leaving `sample` along `dir`.
@@ -197,22 +220,27 @@ mod tests {
         }
     }
 
-    /// Seen from afar, a sphere light sampled on its near half shines like a
-    /// point light of the same power.
+    /// A matte glowing sphere lights a surface facing its center exactly like
+    /// a point light of the same power, even up close, and cone sampling
+    /// gets there with few samples.
     #[test]
-    fn near_half_sampling_matches_a_point_from_afar() {
+    fn sphere_light_matches_a_point_light_up_close() {
         let light = Light { shape: LightShape::Sphere { radius: 0.5 }, ..panel() };
-        let p = light.position + DVec3::new(30.0, -40.0, 0.0);
-        let n = 64;
-        let mut sum = 0.0;
-        for i in 0..n * n {
-            let s = light.sample(((i % n) as f64 + 0.5) / n as f64, ((i / n) as f64 + 0.5) / n as f64, Some(p));
-            let to = p - s.point;
-            sum += light.emission(&s, to.normalize()) / to.length_squared();
+        for distance in [0.8, 2.0, 50.0] {
+            let p = light.position + DVec3::new(0.6, -0.8, 0.0) * distance;
+            let facing = (light.position - p).normalize();
+            let n = 4;
+            let mut sum = 0.0;
+            for i in 0..n * n {
+                let s = light.sample(((i % n) as f64 + 0.5) / n as f64, ((i / n) as f64 + 0.5) / n as f64, Some(p));
+                let to = s.point - p;
+                let l = to.normalize();
+                sum += light.emission(&s, -l) / to.length_squared() * l.dot(facing);
+            }
+            let expected = 1.0 / (4.0 * PI * distance * distance);
+            let got = sum / (n * n) as f64;
+            assert!((got / expected - 1.0).abs() < 0.01, "at {distance}: {got} vs {expected}");
         }
-        let expected = 1.0 / (4.0 * PI * (p - light.position).length_squared());
-        let got = sum / (n * n) as f64;
-        assert!((got / expected - 1.0).abs() < 0.02, "{got} vs {expected}");
     }
 
     #[test]

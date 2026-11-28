@@ -78,13 +78,19 @@ cargo build --release
 cargo run --release -p raytrace-viewer -- assets/scenes/box_test_4.toml
 ```
 
-An egui app with every render and photon setting. It re-renders on each change,
-first as a quick low-res preview and then at full resolution, filling in
-row by row. Photon maps are reused until a photon setting changes, including
-while the camera moves.
+An egui app with every render and photon setting. Photon maps are traced once
+and reused until a photon setting changes, so the camera can move freely with
+photon mapping on.
 
 - **Camera:** drag to orbit, right-drag or shift-drag to pan, scroll to zoom.
-  It shows previews while you move and does a full render once you stop.
+  While you move, each frame is an interactive render: one sample per pixel,
+  one shadow ray per light, and photon light read from estimates precomputed
+  once per photon map (`lookup = "precomputed"`). The preview size adapts to
+  keep frames near 50 ms. On an M1 Pro, the photon-mapped example scenes run
+  at about 17–30 fps at full size; `ripple_glass` drops to half size.
+- **Refining:** once you stop, 16 interactive passes at full size average into
+  a clean image within about a second, then the full-quality render (density
+  estimates, final gathering) fills in row by row.
 - **Photon overlay:** draws the stored photons over the image (direct,
   indirect and caustic, each in its own color, with occluded ones hidden).
   Useful for tuning the gather radii.
@@ -93,7 +99,8 @@ while the camera moves.
 - **Saving:** "Save PNG…" applies the display settings. "Save scene…" writes the
   current settings and camera back to TOML.
 
-The CLI has the same display controls: `--exposure 0.5 --gamma 2.2`.
+The CLI has the same display controls: `--exposure 0.5 --gamma 2.2` (or `--srgb` for the exact sRGB curve), and
+`--interactive` renders exactly what the viewer shows while the camera moves.
 
 Run `raytrace render --help` for all flags. Everything else (radii, exposure,
 depth, background…) is set in the scene file.
@@ -146,6 +153,7 @@ shadows = true
 soft_shadows = false
 reflections = true
 refractions = true
+transparent = false       # true: no background, PNG gets an alpha channel
 
 [photon]
 enabled = false
@@ -156,6 +164,7 @@ direct_lighting = "rays"   # or "map": read the direct photon map, as in 2011
 radius = { direct = 1.0, indirect = 1.0, caustic = 1.0 }   # max search radius
 gather = { direct = 200, indirect = 200, caustic = 80 }    # nearest photons; 0 = all in radius
 exposure = { direct = 1.0, indirect = 1.0, caustic = 1.0 }
+lookup = "density"         # or "precomputed": nearest estimate made once per photon map
 final_gather = 0           # rays per final gather; 0 = read the indirect map
 irradiance_cache = true    # interpolate gathers made at sparse points
 cache_accuracy = 0.25      # smaller = cache points closer together
@@ -219,6 +228,91 @@ the XZ plane) are handy building blocks. Several of the old meshes are
 modeled Z-up (the teapot, the checker planes) or facing +Y (the monkey head)
 and need a `rotate`.
 
+### Transparent renders
+
+With `transparent = true`, camera rays that miss everything are left out of
+the image instead of showing the background, and PNGs are written as RGBA with
+straight alpha. Alpha is the share of a pixel's samples that hit something,
+so edges stay anti-aliased. Reflections and refractions still see
+`background`. Useful for UI graphics and anything composited later.
+
+### Knobs, slider thumbs, toggles and other UI layers
+
+`knob.toml`, `slider_thumb.toml` and `toggle_off.toml` / `toggle_on.toml` are
+controls for audio plugin UIs, made to the layer spec in zi-audio-plugins'
+`docs/GRAPHICS_SPEC.md`: canvases in pixels at 1x (64 × 64 for the knob,
+24 × 12 for the thumb, 24 × 24 for the toggle) rendered at 4x, lit by a
+softbox from the upper left. Their meshes come from three generators:
+
+```sh
+cargo run --release -p raytrace --example knob -- assets/objects --accent-tip 5 \
+    --pointer-raise 1 --bezel-height 3.5 --top-rings 6
+cargo run --release -p raytrace --example slider_thumb -- assets/objects
+cargo run --release -p raytrace --example toggle -- assets/objects
+for s in knob slider_thumb toggle_off toggle_on; do
+    ./target/release/raytrace layers assets/scenes/$s.toml -o renders/machined --no-preview
+done
+./target/release/raytrace preview renders/machined
+```
+
+The knob is a lathed body (dished top with optional machining rings, rounded
+edge, skirt, optional flutes), a raised pointer with an accent tip, and a
+value ring: a dark floor in a moat with a bevelled bezel. The thumb is a
+rounded fader cap with a groove holding an accent line. The toggle is an LED
+push-button: a cap with a domed lens in a small moat, pressed in and lit in
+the "on" scene. Options are listed at the top of each generator in
+`crates/raytrace/examples/`.
+
+`raytrace layers` renders each layer of a scene's `[layers]` table as its own
+transparent PNG with exact sRGB colors, then `preview.png`: the knob and
+slider graphics in the folder composited as the plugins draw them, with value
+arcs and track fills in several accent colors on both background colors
+(`raytrace preview <dir>` redraws it alone). Objects join a layer with
+`layer = "name"`.
+
+```toml
+[layers]
+prefix = "knob-"                  # files are <prefix><layer><suffix>.png
+suffix = "@4x"
+rotating = ["pointer", "accent"]  # drawn at 0°, turned by code
+masks = ["accent"]                # white with coverage alpha, tinted by code
+
+[layers.also]                     # other layers' objects shown in a layer too
+pointer = ["accent"]
+
+[[layers.glow]]                   # an LED glow: translucent core, blurred halo
+layer = "accent"
+radius = 1.8                      # window units
+strength = 0.6                    # halo alpha at the mask's edge
+core = 0.85
+hot = 0.0                         # fade the core toward its middle (wide LEDs)
+
+[[layers.variant]]                # a copy of a layer, exposed differently
+name = "pointer-hover"
+from = "pointer"
+exposure = 0.5
+
+[[layers.shadow]]                 # shadow catcher
+casters = ["pointer", "accent"]
+receivers = ["body"]              # empty: a ground plane facing the camera
+into = "pointer"                  # merge under a layer; else its own file (name)
+opacity = 0.9
+# radius / fade: fade out around the centre; edge_fade: fade at the image edges
+[[layers.shadow.light]]           # lights for this shadow (else the scene's)
+position = [0.0, 60.0, 60.0]
+size = [30.0, 30.0]
+normal = [0.0, -0.707, -0.707]
+```
+
+Each layer is rendered with the other layers' objects held out (they block
+the view but leave the pixel transparent), so the layers stacked add up to
+the whole render. Fixed layers leave the rotating layers out of the scene
+entirely, so no pointer shadow is baked into a body that doesn't turn. A
+rotating part's shadow on a fixed one is merged into the rotating layer
+instead; the knob lights it evenly from four sides so the soft halo looks
+right at any angle. A shadow is its receivers lit with the casters present
+(hidden from the camera) over the receivers lit without them.
+
 ### OBJ/MTL extensions
 
 - An `@sphere` line in an OBJ marks it as a perfect sphere, centered on the
@@ -233,12 +327,16 @@ and need a `rotate`.
 ## Layout
 
 ```
-crates/raytrace       library: scene loading, BVH, tracer, photon maps
+crates/raytrace       library
+  src/photon/         tracing photons, projection maps, kd-tree, estimates, precomputed points
+  src/render/         renderer: pixel loop, direct light, photon lookups, final gather, image
+  src/light.rs        point, sphere and panel lights and how they're sampled
+  src/sampling.rs     shared sampling patterns
 crates/raytrace-cli   `raytrace` binary
-crates/raytrace-viewer  egui interactive viewer
+crates/raytrace-viewer  egui interactive viewer (jobs, orbit camera, preview sizing, overlay)
 assets/scenes         renderable TOML scenes
 assets/objects        OBJ/MTL meshes
-crates/raytrace/examples  mesh generators (`cargo run -p raytrace --example ripple_glass -- assets/objects`)
+crates/raytrace/examples  mesh generators (`cargo run -p raytrace --example ripple_glass -- assets/objects`, `knob`, `slider_thumb`, `toggle`)
 legacy/scenes         original XML scenes
 ```
 

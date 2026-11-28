@@ -1,0 +1,83 @@
+# A linear slider's thumb (a fader cap) for plugin UI graphics, lit like
+# knob.toml. Regenerate the meshes with:
+#   cargo run -p raytrace --example slider_thumb -- assets/objects
+#
+# Units are canvas pixels: the window is the spec's 24 × 12 thumb canvas.
+# `raytrace layers` writes slider-thumb@4x.png (with its shadow merged in)
+# and slider-thumb-accent@4x.png:
+#   raytrace layers assets/scenes/slider_thumb.toml -o renders/knob
+
+[camera]
+eye = [0.0, 0.0, 2000.0]
+target = [0.0, 0.0, 0.0]
+up = [0.0, 1.0, 0.0]
+near = 2000.0
+far = 4000.0
+window = { left = -12.0, right = 12.0, bottom = -6.0, top = 6.0 }
+
+[[light]]  # key softbox, upper left
+position = [-60.0, 90.0, 110.0]
+size = [80.0, 80.0]
+normal = [0.42, -0.62, -0.66]
+diffuse = [0.95, 0.97, 1.0]
+specular = [1.0, 1.0, 1.0]
+
+[[light]]  # fill, right
+position = [120.0, -10.0, 70.0]
+size = [60.0, 60.0]
+normal = [-0.86, 0.07, -0.5]
+diffuse = [0.18, 0.2, 0.22]
+specular = [0.25, 0.27, 0.3]
+
+[[light]]  # rim, low and behind the bottom edge
+position = [10.0, -110.0, 25.0]
+size = [80.0, 20.0]
+normal = [-0.09, 0.97, -0.22]
+diffuse = [0.08, 0.09, 0.1]
+specular = [0.35, 0.38, 0.4]
+
+[[object]]
+mesh = "../objects/slider_thumb.obj"
+layer = "thumb"
+
+[[object]]
+mesh = "../objects/slider_thumb_accent.obj"
+layer = "thumb-accent"
+
+[render]
+height = 48
+samples = 16
+max_depth = 3
+shadows = true
+shadow_rays = 6
+transparent = true
+background = [0.02, 0.025, 0.03]
+
+[layers]
+prefix = "slider-"
+suffix = "@4x"
+masks = ["thumb-accent"]
+
+# The accent line is drawn glowing white in the thumb too, under the
+# translucent tinted mask, so it reads as a lit LED.
+[layers.also]
+thumb = ["thumb-accent"]
+
+[[layers.glow]]
+layer = "thumb-accent"
+radius = 1.0
+strength = 0.6
+core = 0.85
+
+# A soft drop shadow about 1 px down and right, merged into the thumb (the
+# spec has no separate shadow file for it) and faded before the edges.
+[[layers.shadow]]
+casters = ["thumb", "thumb-accent"]
+into = "thumb"
+opacity = 0.6
+edge_fade = 0.8
+
+[[layers.shadow.light]]
+position = [-25.0, 25.0, 75.0]
+size = [40.0, 40.0]
+normal = [0.30, -0.30, -0.90]

@@ -1,0 +1,91 @@
+# An LED push-button toggle, on: the cap pressed in and the lens lit. The
+# lens glows white in toggle-on; toggle-on-accent is a translucent mask with
+# a soft halo that code tints, so the LED takes the group's accent colour
+# with a hot centre. See toggle_off.toml.
+#   raytrace layers assets/scenes/toggle_on.toml -o renders/machined
+
+[camera]
+eye = [0.0, 0.0, 2000.0]
+target = [0.0, 0.0, 0.0]
+up = [0.0, 1.0, 0.0]
+near = 2000.0
+far = 4000.0
+window = { left = -12.0, right = 12.0, bottom = -12.0, top = 12.0 }
+
+[[light]]  # key softbox, upper left
+position = [-60.0, 90.0, 110.0]
+size = [80.0, 80.0]
+normal = [0.42, -0.62, -0.66]
+diffuse = [0.95, 0.97, 1.0]
+specular = [1.0, 1.0, 1.0]
+
+[[light]]  # fill, right
+position = [120.0, -10.0, 70.0]
+size = [60.0, 60.0]
+normal = [-0.86, 0.07, -0.5]
+diffuse = [0.18, 0.2, 0.22]
+specular = [0.25, 0.27, 0.3]
+
+[[light]]  # rim, low and behind the bottom edge
+position = [10.0, -110.0, 25.0]
+size = [80.0, 20.0]
+normal = [-0.09, 0.97, -0.22]
+diffuse = [0.08, 0.09, 0.1]
+specular = [0.35, 0.38, 0.4]
+
+[[material]]  # replaces the dark lens
+name = "toggle_lens"
+ka = [0.8, 0.82, 0.85]
+kd = [0.2, 0.2, 0.2]
+ks = [0.5, 0.5, 0.5]
+shininess = 60.0
+
+[[object]]
+mesh = "../objects/toggle_bezel.obj"
+layer = "on"
+
+[[object]]  # pressed in
+mesh = "../objects/toggle_cap.obj"
+translate = [0.0, 0.0, -0.8]
+layer = "on"
+
+[[object]]
+mesh = "../objects/toggle_lens.obj"
+translate = [0.0, 0.0, -0.8]
+layer = "on-accent"
+
+[render]
+height = 96
+samples = 16
+max_depth = 3
+shadows = true
+shadow_rays = 6
+transparent = true
+background = [0.02, 0.025, 0.03]
+
+[layers]
+prefix = "toggle-"
+suffix = "@4x"
+masks = ["on-accent"]
+
+[layers.also]
+on = ["on-accent"]
+
+[[layers.glow]]
+layer = "on-accent"
+radius = 1.4
+strength = 0.6
+core = 0.9
+hot = 0.55
+
+# A soft drop shadow onto the panel around the bezel, merged in.
+[[layers.shadow]]
+casters = ["on", "on-accent"]
+into = "on"
+opacity = 0.5
+edge_fade = 1.5
+
+[[layers.shadow.light]]
+position = [-25.0, 25.0, 75.0]
+size = [40.0, 40.0]
+normal = [0.30, -0.30, -0.90]
