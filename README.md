@@ -249,6 +249,7 @@ at 4x, lit by a softbox from the upper left.
 | `toggle_off`, `toggle_on` | `toggle-off`, `-on`, `-on-accent` | 24 × 24 |
 | `button_normal`, `button_down`, `button_on` | `button-normal`, `-hover`, `-down`, `-on`, `-on-accent` | 24 × 24, 9-slice |
 | `combo`, `combo_arrow` | `combo-background`, `-background-hover`, `combo-arrow` | 24 × 24, 9-slice; 12 × 12 |
+| (the `background_tile` example) | `background-tile@2x` | 256 × 256 at 2x |
 
 Their meshes come from four generators:
 
@@ -275,7 +276,18 @@ uniform along each edge with its corners inside the caps, and their scenes
 use the knob's lights 20 times as far away, so the light's direction (and so
 the shading) is the same all along an edge: a raised button, the same pushed
 in with an LED strip under the text for "on", and a recessed field with a
-lip for the combo box, plus its chevron arrow. Options are listed at the top of each generator in
+lip for the combo box, plus its chevron arrow.
+
+The background tile isn't ray traced: a mesh fine enough for sub-pixel grain
+over a whole tile would run to millions of triangles. The `background_tile`
+example shades a periodic height field directly, with the controls' key
+light direction, and writes it as a low-contrast overlay (white or black
+with a few percent alpha) that tiles exactly. Styles are `powder` (the
+default), `brushed` and `perforated`:
+
+```sh
+cargo run --release -p raytrace --example background_tile -- renders/machined --style powder
+``` Options are listed at the top of each generator in
 `crates/raytrace/examples/`.
 
 `raytrace layers` renders each layer of a scene's `[layers]` table as its own
