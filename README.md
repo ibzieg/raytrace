@@ -236,20 +236,29 @@ straight alpha. Alpha is the share of a pixel's samples that hit something,
 so edges stay anti-aliased. Reflections and refractions still see
 `background`. Useful for UI graphics and anything composited later.
 
-### Knobs, slider thumbs, toggles and other UI layers
+### UI controls: knobs, sliders, toggles, buttons and combo boxes
 
-`knob.toml`, `slider_thumb.toml` and `toggle_off.toml` / `toggle_on.toml` are
-controls for audio plugin UIs, made to the layer spec in zi-audio-plugins'
-`docs/GRAPHICS_SPEC.md`: canvases in pixels at 1x (64 × 64 for the knob,
-24 × 12 for the thumb, 24 × 24 for the toggle) rendered at 4x, lit by a
-softbox from the upper left. Their meshes come from three generators:
+These scenes are controls for audio plugin UIs, made to the layer spec in
+zi-audio-plugins' `docs/GRAPHICS_SPEC.md`: canvases in pixels at 1x rendered
+at 4x, lit by a softbox from the upper left.
+
+| Scenes | Files | Canvas |
+| --- | --- | --- |
+| `knob` | `knob-ring`, `-body`, `-pointer`, `-pointer-hover`, `-accent` | 64 × 64 |
+| `slider_thumb` | `slider-thumb`, `-thumb-accent` | 24 × 12 |
+| `toggle_off`, `toggle_on` | `toggle-off`, `-on`, `-on-accent` | 24 × 24 |
+| `button_normal`, `button_down`, `button_on` | `button-normal`, `-hover`, `-down`, `-on`, `-on-accent` | 24 × 24, 9-slice |
+| `combo`, `combo_arrow` | `combo-background`, `-background-hover`, `combo-arrow` | 24 × 24, 9-slice; 12 × 12 |
+
+Their meshes come from four generators:
 
 ```sh
 cargo run --release -p raytrace --example knob -- assets/objects --accent-tip 5 \
     --pointer-raise 1 --bezel-height 3.5 --top-rings 6
 cargo run --release -p raytrace --example slider_thumb -- assets/objects
 cargo run --release -p raytrace --example toggle -- assets/objects
-for s in knob slider_thumb toggle_off toggle_on; do
+cargo run --release -p raytrace --example nine_slice -- assets/objects
+for s in knob slider_thumb toggle_off toggle_on button_normal button_down button_on combo combo_arrow; do
     ./target/release/raytrace layers assets/scenes/$s.toml -o renders/machined --no-preview
 done
 ./target/release/raytrace preview renders/machined
@@ -260,7 +269,13 @@ edge, skirt, optional flutes), a raised pointer with an accent tip, and a
 value ring: a dark floor in a moat with a bevelled bezel. The thumb is a
 rounded fader cap with a groove holding an accent line. The toggle is an LED
 push-button: a cap with a domed lens in a small moat, pressed in and lit in
-the "on" scene. Options are listed at the top of each generator in
+the "on" scene. Buttons and combo boxes are drawn by code as 9-slices (6 px
+caps kept, edges and middle stretched), so `nine_slice` keeps every shape
+uniform along each edge with its corners inside the caps, and their scenes
+use the knob's lights 20 times as far away, so the light's direction (and so
+the shading) is the same all along an edge: a raised button, the same pushed
+in with an LED strip under the text for "on", and a recessed field with a
+lip for the combo box, plus its chevron arrow. Options are listed at the top of each generator in
 `crates/raytrace/examples/`.
 
 `raytrace layers` renders each layer of a scene's `[layers]` table as its own
@@ -338,7 +353,7 @@ crates/raytrace-cli   `raytrace` binary
 crates/raytrace-viewer  egui interactive viewer (jobs, orbit camera, preview sizing, overlay)
 assets/scenes         renderable TOML scenes
 assets/objects        OBJ/MTL meshes
-crates/raytrace/examples  mesh generators (`cargo run -p raytrace --example ripple_glass -- assets/objects`, `knob`, `slider_thumb`, `toggle`)
+crates/raytrace/examples  mesh generators (`cargo run -p raytrace --example ripple_glass -- assets/objects`, `knob`, `slider_thumb`, `toggle`, `nine_slice`), sharing `raytrace::meshgen`
 legacy/scenes         original XML scenes
 ```
 

@@ -1,6 +1,7 @@
-//! Building blocks for mesh generators (the `knob`, `slider_thumb` and
-//! `toggle` examples): an OBJ text writer that can lathe profiles, a
-//! `--key value` option parser, and writing the generated files.
+//! Building blocks for mesh generators (the `knob`, `slider_thumb`,
+//! `toggle`, `button` and `combo` examples): an OBJ text writer that can
+//! lathe profiles and lay out height fields, shape helpers, a `--key value`
+//! option parser, and writing the generated files.
 
 use std::f64::consts::TAU;
 use std::fmt::Write as _;
@@ -10,6 +11,63 @@ use std::path::{Path, PathBuf};
 pub fn smoothstep(t: f64) -> f64 {
     let t = t.clamp(0.0, 1.0);
     t * t * (3.0 - 2.0 * t)
+}
+
+/// Distance inside a rounded rectangle centred on the origin, with half
+/// sizes `half_width` × `half_height` and corner radius `corner`; negative
+/// outside.
+pub fn rounded_rect_inside(half_width: f64, half_height: f64, corner: f64, x: f64, y: f64) -> f64 {
+    let (qx, qy) = (x.abs() - half_width + corner, y.abs() - half_height + corner);
+    -(qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - corner)
+}
+
+/// A square grid of points `step` apart, `nx` × `ny` cells from `(x0, y0)`.
+#[derive(Clone, Copy, Debug)]
+pub struct Grid {
+    pub x0: f64,
+    pub y0: f64,
+    pub step: f64,
+    pub nx: usize,
+    pub ny: usize,
+}
+
+impl Grid {
+    /// Covers -half_width..half_width × -half_height..half_height with a
+    /// cell to spare on each side, centred on the origin.
+    pub fn centred(half_width: f64, half_height: f64, step: f64) -> Self {
+        let nx = (2.0 * (half_width + step) / step).ceil() as usize;
+        let ny = (2.0 * (half_height + step) / step).ceil() as usize;
+        Self { x0: -(nx as f64) * step * 0.5, y0: -(ny as f64) * step * 0.5, step, nx, ny }
+    }
+
+    pub fn point(&self, i: usize, j: usize) -> (f64, f64) {
+        (self.x0 + i as f64 * self.step, self.y0 + j as f64 * self.step)
+    }
+}
+
+/// The vertices of a height field written by [`ObjWriter::height_field`],
+/// for adding its faces.
+pub struct HeightField {
+    grid: Grid,
+    ids: Vec<usize>,
+}
+
+impl HeightField {
+    /// Adds a quad for each cell `keep` accepts, given the cell's corners.
+    /// Calling it again (after a `usemtl`) gives other cells another
+    /// material over the same vertices.
+    pub fn faces(&self, obj: &mut ObjWriter, keep: impl Fn([(f64, f64); 4]) -> bool) {
+        let g = &self.grid;
+        let id = |i: usize, j: usize| self.ids[j * (g.nx + 1) + i];
+        for j in 0..g.ny {
+            for i in 0..g.nx {
+                let corners = [g.point(i, j), g.point(i + 1, j), g.point(i, j + 1), g.point(i + 1, j + 1)];
+                if keep(corners) {
+                    obj.quad(id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
+                }
+            }
+        }
+    }
 }
 
 /// OBJ text being assembled, with 1-based vertex numbering.
@@ -69,6 +127,21 @@ impl ObjWriter {
             })
             .collect();
         self.connect_rings(centre, &rings);
+    }
+
+    /// Writes a vertex at `height(x, y)` for every point of `grid`, row by
+    /// row. Add faces with [`HeightField::faces`]. Seen from above (the only
+    /// view these are made for), the steep cells where the height drops to
+    /// the ground make the sides.
+    pub fn height_field(&mut self, grid: &Grid, height: impl Fn(f64, f64) -> f64) -> HeightField {
+        let mut ids = Vec::with_capacity((grid.nx + 1) * (grid.ny + 1));
+        for j in 0..=grid.ny {
+            for i in 0..=grid.nx {
+                let (x, y) = grid.point(i, j);
+                ids.push(self.vertex(x, y, height(x, y)));
+            }
+        }
+        HeightField { grid: *grid, ids }
     }
 
     /// Joins rings of vertices (each going counter-clockwise around Z, all the
@@ -155,6 +228,30 @@ mod tests {
         assert_eq!(seen, [("height".into(), "3.5".into()), ("name".into(), "x".into())]);
         assert!(parse_options(["--height".to_string()].into_iter(), |_, _| Ok(())).is_err());
         assert!(number("height", "abc").is_err());
+    }
+
+    #[test]
+    fn height_fields_share_vertices_between_face_sets() {
+        let mut obj = ObjWriter::new("Test", "a test", "t.mtl", "t");
+        let grid = Grid::centred(1.0, 1.0, 0.5);
+        let field = obj.height_field(&grid, |x, y| x + y);
+        field.faces(&mut obj, |c| c[0].0 < 0.0);
+        obj.usemtl("u");
+        field.faces(&mut obj, |c| c[0].0 >= 0.0);
+        let text = obj.finish();
+        let count = |prefix: &str| text.lines().filter(|l| l.starts_with(prefix)).count();
+        assert_eq!((grid.nx, grid.ny), (6, 6));
+        assert_eq!(count("v "), 49);
+        assert_eq!(count("f "), 2 * 36);
+        assert!(text.contains("v -1.50000 -1.50000 -3.00000"));
+    }
+
+    #[test]
+    fn rounded_rect_distance() {
+        assert_eq!(rounded_rect_inside(4.0, 2.0, 1.0, 0.0, 0.0), 2.0);
+        assert_eq!(rounded_rect_inside(4.0, 2.0, 1.0, 5.0, 0.0), -1.0);
+        // The corner is rounded: the box's corner point is outside.
+        assert!(rounded_rect_inside(4.0, 2.0, 1.0, 4.0, 2.0) < 0.0);
     }
 
     #[test]

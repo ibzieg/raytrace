@@ -17,7 +17,7 @@
 
 use std::path::PathBuf;
 
-use raytrace::meshgen::{ObjWriter, number, parse_options, smoothstep, write_files};
+use raytrace::meshgen::{Grid, ObjWriter, number, parse_options, rounded_rect_inside, smoothstep, write_files};
 
 const SOURCE: &str = "crates/raytrace/examples/slider_thumb.rs";
 
@@ -111,8 +111,7 @@ impl Params {
 
 /// Distance inside the rounded-rectangle footprint (negative outside).
 fn inside(p: &Params, x: f64, y: f64) -> f64 {
-    let (qx, qy) = (x.abs() - p.half_width + p.corner, y.abs() - p.half_height + p.corner);
-    -(qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - p.corner)
+    rounded_rect_inside(p.half_width, p.half_height, p.corner, x, y)
 }
 
 /// How deep the groove is at `(x, y)`, as a fraction of its depth.
@@ -139,28 +138,9 @@ fn height(p: &Params, x: f64, y: f64) -> f64 {
 /// only cells that touch it.
 fn thumb(p: &Params, mtllib: &str) -> String {
     let mut obj = ObjWriter::new("Slider thumb", SOURCE, mtllib, &p.name);
-    let step = 1.0 / p.resolution;
-    let (nx, ny) =
-        ((2.0 * (p.half_width + step) / step).ceil() as usize, (2.0 * (p.half_height + step) / step).ceil() as usize);
-    let (x0, y0) = (-(nx as f64) * step * 0.5, -(ny as f64) * step * 0.5);
-    let mut ids = vec![0usize; (nx + 1) * (ny + 1)];
-    for j in 0..=ny {
-        for i in 0..=nx {
-            let (x, y) = (x0 + i as f64 * step, y0 + j as f64 * step);
-            ids[j * (nx + 1) + i] = obj.vertex(x, y, height(p, x, y));
-        }
-    }
-    let id = |i: usize, j: usize| ids[j * (nx + 1) + i];
-    for j in 0..ny {
-        for i in 0..nx {
-            let touches = [(i, j), (i + 1, j), (i, j + 1), (i + 1, j + 1)]
-                .iter()
-                .any(|&(a, b)| inside(p, x0 + a as f64 * step, y0 + b as f64 * step) >= 0.0);
-            if touches {
-                obj.quad(id(i, j), id(i + 1, j), id(i + 1, j + 1), id(i, j + 1));
-            }
-        }
-    }
+    let grid = Grid::centred(p.half_width, p.half_height, 1.0 / p.resolution);
+    let field = obj.height_field(&grid, |x, y| height(p, x, y));
+    field.faces(&mut obj, |corners| corners.iter().any(|&(x, y)| inside(p, x, y) >= 0.0));
     obj.finish()
 }
 

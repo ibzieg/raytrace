@@ -1,0 +1,55 @@
+# A text button pushed in (button-down): darker, with the shading reversed.
+# Regenerate the meshes with:
+#   cargo run -p raytrace --example nine_slice -- assets/objects
+# Units are canvas pixels; code draws this 24 × 24 canvas as a 9-slice
+# (6 px caps) stretched to the control's size. Export with:
+#   raytrace layers assets/scenes/button_down.toml -o renders/machined
+
+[camera]
+eye = [0.0, 0.0, 2000.0]
+target = [0.0, 0.0, 0.0]
+up = [0.0, 1.0, 0.0]
+near = 2000.0
+far = 4000.0
+window = { left = -12, right = 12, bottom = -12, top = 12 }
+
+# knob.toml's lights, 20 times as far away with the same angular size, so
+# their direction is the same everywhere on the canvas and stretched edges
+# stay uniform.
+[[light]]  # key softbox, upper left
+position = [-1200.0, 1800.0, 2200.0]
+size = [1600.0, 1600.0]
+normal = [0.42, -0.62, -0.66]
+diffuse = [0.95, 0.97, 1.0]
+specular = [1.0, 1.0, 1.0]
+
+[[light]]  # fill, right
+position = [2400.0, -200.0, 1400.0]
+size = [1200.0, 1200.0]
+normal = [-0.86, 0.07, -0.5]
+diffuse = [0.18, 0.2, 0.22]
+specular = [0.25, 0.27, 0.3]
+
+[[light]]  # rim, low and behind the bottom edge
+position = [200.0, -2200.0, 500.0]
+size = [1600.0, 400.0]
+normal = [-0.09, 0.97, -0.22]
+diffuse = [0.08, 0.09, 0.1]
+specular = [0.35, 0.38, 0.4]
+
+[[object]]
+mesh = "../objects/nine_slice_pressed.obj"
+layer = "down"
+
+[render]
+height = 96
+samples = 25
+max_depth = 3
+shadows = true
+shadow_rays = 8
+transparent = true
+background = [0.02, 0.025, 0.03]
+
+[layers]
+prefix = "button-"
+suffix = "@4x"

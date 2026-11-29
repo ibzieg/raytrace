@@ -39,6 +39,17 @@ const TOGGLE: usize = 48;
 const TOGGLE_CELL_HEIGHT: usize = 72;
 /// Which toggle columns are on.
 const TOGGLE_ON: [bool; 6] = [false, true, false, true, true, true];
+/// Buttons and combo boxes are 9-slice on a 24 × 24 canvas with 6 px caps;
+/// the arrow is 12 × 12, 6 px from the field's right edge.
+const NINE_SLICE: usize = 48;
+const NINE_SLICE_CAP: usize = 12;
+const ARROW: usize = 24;
+const NINE_SLICE_ROW_HEIGHT: usize = 72;
+const CONTROL_HEIGHT: usize = 48;
+/// Buttons in each state, and combo boxes at a few widths (2x).
+const BUTTON_WIDTH: usize = 176;
+const COMBO_WIDTHS: [usize; 3] = [180, 240, 300];
+const GAP: usize = 16;
 
 const GRID_BACKGROUND: [f32; 3] = rgb(0x243B42);
 const GRID_FOREGROUND: [f32; 3] = rgb(0x365963);
@@ -182,6 +193,21 @@ impl Sheet {
         }
     }
 
+    /// Draws a 9-slice `plane` stretched over `w` × `h` at `(x0, y0)`.
+    fn draw_nine_slice(&mut self, plane: &Plane, x0: usize, y0: usize, w: usize, h: usize, tint: Option<[f32; 3]>) {
+        for y in 0..h {
+            let sy = nine_slice_source(y as f64 + 0.5, h, plane.h, NINE_SLICE_CAP);
+            for x in 0..w {
+                let sx = nine_slice_source(x as f64 + 0.5, w, plane.w, NINE_SLICE_CAP);
+                let mut p = plane.sample(sx, sy);
+                if let Some(t) = tint {
+                    p = [t[0] * p[3], t[1] * p[3], t[2] * p[3], p[3]];
+                }
+                self.over(x0 + x, y0 + y, p);
+            }
+        }
+    }
+
     /// Covers pixels by `coverage(dx, dy)` measured from `(cx, cy)`, within
     /// `reach` of it.
     fn shape(&mut self, cx: f64, cy: f64, reach: f64, c: [f32; 3], coverage: impl Fn(f64, f64) -> f32) {
@@ -255,6 +281,12 @@ struct Graphics {
     toggle_off: Option<Plane>,
     toggle_on: Option<Plane>,
     toggle_accent: Option<Plane>,
+    /// normal, hover, down, on; missing states fall back as the plugins do.
+    buttons: [Option<Plane>; 4],
+    button_accent: Option<Plane>,
+    combo: Option<Plane>,
+    combo_hover: Option<Plane>,
+    combo_arrow: Option<Plane>,
 }
 
 impl Graphics {
@@ -273,16 +305,37 @@ impl Graphics {
             toggle_off: Plane::load(&file("toggle-off"), TOGGLE, TOGGLE, false)?,
             toggle_on: Plane::load(&file("toggle-on"), TOGGLE, TOGGLE, false)?,
             toggle_accent: Plane::load(&file("toggle-on-accent"), TOGGLE, TOGGLE, true)?,
+            buttons: [
+                Plane::load(&file("button-normal"), NINE_SLICE, NINE_SLICE, false)?,
+                Plane::load(&file("button-hover"), NINE_SLICE, NINE_SLICE, false)?,
+                Plane::load(&file("button-down"), NINE_SLICE, NINE_SLICE, false)?,
+                Plane::load(&file("button-on"), NINE_SLICE, NINE_SLICE, false)?,
+            ],
+            button_accent: Plane::load(&file("button-on-accent"), NINE_SLICE, NINE_SLICE, true)?,
+            combo: Plane::load(&file("combo-background"), NINE_SLICE, NINE_SLICE, false)?,
+            combo_hover: Plane::load(&file("combo-background-hover"), NINE_SLICE, NINE_SLICE, false)?,
+            combo_arrow: Plane::load(&file("combo-arrow"), ARROW, ARROW, false)?,
         })
     }
 
     fn is_empty(&self) -> bool {
-        self.knob.is_empty() && self.thumb.is_none() && self.toggle_off.is_none()
+        self.knob.is_empty()
+            && self.thumb.is_none()
+            && self.toggle_off.is_none()
+            && self.buttons[0].is_none()
+            && self.combo.is_none()
+    }
+
+    /// A button state's art, falling back as the plugins do: hover to
+    /// normal, down and on to hover.
+    fn button(&self, state: usize) -> Option<&Plane> {
+        const FALLBACK: [Option<usize>; 4] = [None, Some(0), Some(1), Some(1)];
+        self.buttons[state].as_ref().or_else(|| FALLBACK[state].and_then(|s| self.button(s)))
     }
 }
 
 /// The sheet: a row of cells per background for each kind of control found,
-/// knobs, then sliders, then toggles.
+/// knobs, then sliders, toggles, buttons and combo boxes.
 fn compose(graphics: &Graphics) -> Sheet {
     let backgrounds = [GRID_BACKGROUND, GRID_FOREGROUND];
     let toggles = graphics.toggle_off.as_ref().zip(graphics.toggle_on.as_ref());
@@ -290,6 +343,8 @@ fn compose(graphics: &Graphics) -> Sheet {
         if graphics.knob.is_empty() { 0 } else { CELL },
         graphics.thumb.as_ref().map_or(0, |_| SLIDER_CELL_HEIGHT),
         toggles.map_or(0, |_| TOGGLE_CELL_HEIGHT),
+        graphics.buttons[0].as_ref().map_or(0, |_| NINE_SLICE_ROW_HEIGHT),
+        graphics.combo.as_ref().map_or(0, |_| NINE_SLICE_ROW_HEIGHT),
     ];
     let w = VALUES.len() * CELL;
     let h = row_heights.iter().sum::<usize>() * backgrounds.len();
@@ -324,7 +379,66 @@ fn compose(graphics: &Graphics) -> Sheet {
             }
         }
     }
+    top += row_heights[2] * backgrounds.len();
+    if graphics.buttons[0].is_some() {
+        for (row, &bg) in backgrounds.iter().enumerate() {
+            draw_button_row(&mut sheet, graphics, top + row * NINE_SLICE_ROW_HEIGHT, bg);
+        }
+    }
+    top += row_heights[3] * backgrounds.len();
+    if let Some(combo) = &graphics.combo {
+        for (row, &bg) in backgrounds.iter().enumerate() {
+            draw_combo_row(&mut sheet, graphics, combo, top + row * NINE_SLICE_ROW_HEIGHT, bg);
+        }
+    }
     sheet
+}
+
+/// Buttons in each state, normal, hover, down and on, the on one with its
+/// accent tinted.
+fn draw_button_row(sheet: &mut Sheet, graphics: &Graphics, y0: usize, bg: [f32; 3]) {
+    sheet.fill(0, y0, sheet.w, NINE_SLICE_ROW_HEIGHT, bg);
+    let y = y0 + (NINE_SLICE_ROW_HEIGHT - CONTROL_HEIGHT) / 2;
+    for state in 0..4 {
+        let Some(plane) = graphics.button(state) else { continue };
+        let x = GAP / 2 + state * (BUTTON_WIDTH + GAP);
+        sheet.draw_nine_slice(plane, x, y, BUTTON_WIDTH, CONTROL_HEIGHT, None);
+        if let (3, Some(mask)) = (state, &graphics.button_accent) {
+            sheet.draw_nine_slice(mask, x, y, BUTTON_WIDTH, CONTROL_HEIGHT, Some(ACCENTS[0]));
+        }
+    }
+}
+
+/// Combo boxes at a few widths, the middle one hovered, each with its
+/// arrow 6 px (12 at 2x) from the right edge.
+fn draw_combo_row(sheet: &mut Sheet, graphics: &Graphics, combo: &Plane, y0: usize, bg: [f32; 3]) {
+    sheet.fill(0, y0, sheet.w, NINE_SLICE_ROW_HEIGHT, bg);
+    let y = y0 + (NINE_SLICE_ROW_HEIGHT - CONTROL_HEIGHT) / 2;
+    let mut x = GAP / 2;
+    for (i, &width) in COMBO_WIDTHS.iter().enumerate() {
+        let plane = if i == 1 { graphics.combo_hover.as_ref().unwrap_or(combo) } else { combo };
+        sheet.draw_nine_slice(plane, x, y, width, CONTROL_HEIGHT, None);
+        if let Some(arrow) = &graphics.combo_arrow {
+            let centre = ((x + width) as f64 - (ARROW / 2 + ARROW / 2) as f64, (y + CONTROL_HEIGHT / 2) as f64);
+            sheet.draw(arrow, centre.0, centre.1, 0.0, None);
+        }
+        x += width + GAP;
+    }
+}
+
+/// Where destination pixel coordinate `d` (along a control `len` long)
+/// comes from in a 9-slice source `src` long with caps `cap`: the caps
+/// one to one, the middle stretched. Caps shrink to fit short controls.
+fn nine_slice_source(d: f64, len: usize, src: usize, cap: usize) -> f64 {
+    let dest_cap = cap.min(len / 2) as f64;
+    let (len, src, cap) = (len as f64, src as f64, cap as f64);
+    if d < dest_cap {
+        d * cap / dest_cap
+    } else if d >= len - dest_cap {
+        src - (len - d) * cap / dest_cap
+    } else {
+        cap + (d - dest_cap) * (src - 2.0 * cap) / (len - 2.0 * dest_cap)
+    }
 }
 
 fn accent_for(col: usize) -> [f32; 3] {
@@ -491,6 +605,28 @@ mod tests {
         // Column 0 is off (untinted), column 1 is on (tinted with its accent).
         assert_eq!(centre(0), [1.0; 3]);
         assert_eq!(centre(1), accent_for(1));
+    }
+
+    #[test]
+    fn nine_slice_keeps_caps_and_stretches_the_middle() {
+        // A 48 px source with 12 px caps stretched to 176.
+        assert_eq!(nine_slice_source(5.0, 176, 48, 12), 5.0);
+        assert_eq!(nine_slice_source(171.0, 176, 48, 12), 43.0);
+        assert_eq!(nine_slice_source(88.0, 176, 48, 12), 24.0);
+        // Same size: one to one.
+        assert_eq!(nine_slice_source(30.0, 48, 48, 12), 30.0);
+        // Shorter than two caps: the caps shrink to half each (10 px), so
+        // halfway into one is halfway into the source cap.
+        assert_eq!(nine_slice_source(5.0, 20, 48, 12), 6.0);
+    }
+
+    #[test]
+    fn button_states_fall_back_like_the_plugins() {
+        let graphics = Graphics { buttons: [Some(white(NINE_SLICE)), None, None, None], ..Graphics::default() };
+        for state in 0..4 {
+            assert!(graphics.button(state).is_some());
+        }
+        assert!(Graphics::default().button(3).is_none());
     }
 
     #[test]
