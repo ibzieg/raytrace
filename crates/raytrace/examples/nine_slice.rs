@@ -8,6 +8,8 @@
 //! - `<name>_field.obj`: the combo box's recessed field with a thin lip
 //! - `<name>_arrow.obj`: a rounded chevron for the combo box's arrow, on
 //!   its own 12 × 12 canvas
+//! - `<name>_frame.obj`: the panel frame, a rounded rim with nothing inside
+//!   it, so the window background shows through the panel
 //!
 //! ```sh
 //! cargo run -p raytrace --example nine_slice -- assets/objects
@@ -50,8 +52,35 @@ struct Params {
     arrow_half_width: f64,
     arrow_half_height: f64,
     arrow_stroke: f64,
+    /// The panel frame: half the size of its footprint, its corner radius,
+    /// and its rim's width and height.
+    frame: Frame,
     /// Grid samples per pixel.
     resolution: f64,
+}
+
+/// A rim around an empty middle: a rounded bead `width` wide and `height`
+/// tall, its outer edge `half` from the centre.
+#[derive(Clone, Copy, Debug)]
+struct Frame {
+    half: f64,
+    corner: f64,
+    width: f64,
+    height: f64,
+}
+
+impl Frame {
+    /// Distance inside the footprint's edge at `(x, y)`.
+    fn inside(&self, x: f64, y: f64) -> f64 {
+        rounded_rect_inside(self.half, self.half, self.corner, x, y)
+    }
+
+    /// Height at distance `d` inside the footprint's edge: a half ellipse
+    /// across the rim, nothing either side of it.
+    fn height(&self, d: f64) -> f64 {
+        let t = (2.0 * d / self.width - 1.0).abs();
+        if t >= 1.0 { 0.0 } else { self.height * (1.0 - t * t).sqrt() }
+    }
 }
 
 /// A lip around a lowered face: the lip rises to `lip`, rounded over
@@ -102,6 +131,7 @@ impl Default for Params {
             arrow_half_width: 2.8,
             arrow_half_height: 1.4,
             arrow_stroke: 0.85,
+            frame: Frame { half: 10.75, corner: 4.5, width: 2.5, height: 1.8 },
             resolution: 8.0,
         }
     }
@@ -134,6 +164,10 @@ impl Params {
             "arrow-half-width" => p.arrow_half_width = num()?,
             "arrow-half-height" => p.arrow_half_height = num()?,
             "arrow-stroke" => p.arrow_stroke = num()?,
+            "frame-half" => p.frame.half = num()?,
+            "frame-corner" => p.frame.corner = num()?,
+            "frame-width" => p.frame.width = num()?,
+            "frame-height" => p.frame.height = num()?,
             "resolution" => p.resolution = num()?,
             _ => return Err(format!("unknown option --{key}")),
         }
@@ -141,14 +175,17 @@ impl Params {
     }
 
     fn check(&self) -> Result<(), String> {
-        if self.half > 12.0 {
-            return Err("--half must fit the 24 × 24 canvas (at most 12)".into());
+        if self.half > 12.0 || self.frame.half > 12.0 {
+            return Err("--half and --frame-half must fit the 24 × 24 canvas (at most 12)".into());
         }
         // Everything that isn't uniform along an edge must stay in the 6 px
         // caps: the rounded corners, and the LED strip's ends.
         let cap_edge = 12.0 - 6.0;
-        if 12.0 - self.half + self.corner > 6.0 {
+        if 12.0 - self.half + self.corner > 6.0 || 12.0 - self.frame.half + self.frame.corner > 6.0 {
             return Err("the rounded corners must fit in the 6 px caps".into());
+        }
+        if 12.0 - self.frame.half + self.frame.width > 6.0 {
+            return Err("--frame-width must keep the rim in the 6 px caps".into());
         }
         if self.half - self.led_inset < cap_edge {
             return Err("--led-inset must keep the LED's ends in the caps".into());
@@ -234,6 +271,17 @@ fn led(p: &Params, mtllib: &str) -> String {
     obj.finish()
 }
 
+/// The panel frame's rim. Only faces on the rim are written; the middle and
+/// the outside are left empty (transparent).
+fn frame(p: &Params, mtllib: &str) -> String {
+    let f = p.frame;
+    let mut obj = ObjWriter::new("Panel frame", SOURCE, mtllib, &format!("{}_frame", p.name));
+    let grid = Grid::centred(f.half, f.half, 1.0 / p.resolution);
+    let field = obj.height_field(&grid, |x, y| f.height(f.inside(x, y)));
+    field.faces(&mut obj, |c| c.iter().any(|&(x, y)| f.height(f.inside(x, y)) > 0.0));
+    obj.finish()
+}
+
 /// Distance from `(x, y)` to the chevron's centre line, which points down:
 /// from the upper left to the bottom middle to the upper right.
 fn chevron_distance(p: &Params, x: f64, y: f64) -> f64 {
@@ -303,6 +351,13 @@ Ks 0.1 0.1 0.1
 Ns 20
 Ir 0.0
 
+newmtl {n}_frame
+Ka 0.008 0.0095 0.0105
+Kd 0.056 0.068 0.074
+Ks 0.45 0.48 0.5
+Ns 40
+Ir 0.04
+
 newmtl {n}_arrow
 Ka 0.03 0.035 0.04
 Kd 0.54 0.63 0.67
@@ -329,6 +384,7 @@ fn main() {
         (format!("{}_led.obj", p.name), led(&p, &mtllib)),
         (format!("{}_field.obj", p.name), field(&p, &mtllib)),
         (format!("{}_arrow.obj", p.name), arrow(&p, &mtllib)),
+        (format!("{}_frame.obj", p.name), frame(&p, &mtllib)),
     ];
     if let Err(e) = write_files(&dir, &files) {
         eprintln!("error: {e}");

@@ -236,7 +236,7 @@ straight alpha. Alpha is the share of a pixel's samples that hit something,
 so edges stay anti-aliased. Reflections and refractions still see
 `background`. Useful for UI graphics and anything composited later.
 
-### UI controls: knobs, sliders, toggles, buttons and combo boxes
+### UI controls: knobs, sliders, toggles, buttons, combo boxes and panels
 
 These scenes are controls for audio plugin UIs, made to the layer spec in
 zi-audio-plugins' `docs/GRAPHICS_SPEC.md`: canvases in pixels at 1x rendered
@@ -249,6 +249,7 @@ at 4x, lit by a softbox from the upper left.
 | `toggle_off`, `toggle_on` | `toggle-off`, `-on`, `-on-accent` | 24 × 24 |
 | `button_normal`, `button_down`, `button_on` | `button-normal`, `-hover`, `-down`, `-on`, `-on-accent` | 24 × 24, 9-slice |
 | `combo`, `combo_arrow` | `combo-background`, `-background-hover`, `combo-arrow` | 24 × 24, 9-slice; 12 × 12 |
+| `panel_frame` | `panel-frame` | 24 × 24, 9-slice |
 | (the `background_tile` example) | `background-tile@2x` | 256 × 256 at 2x |
 
 Their meshes come from four generators:
@@ -259,7 +260,7 @@ cargo run --release -p raytrace --example knob -- assets/objects --accent-tip 5 
 cargo run --release -p raytrace --example slider_thumb -- assets/objects
 cargo run --release -p raytrace --example toggle -- assets/objects
 cargo run --release -p raytrace --example nine_slice -- assets/objects
-for s in knob slider_thumb toggle_off toggle_on button_normal button_down button_on combo combo_arrow; do
+for s in knob slider_thumb toggle_off toggle_on button_normal button_down button_on combo combo_arrow panel_frame; do
     ./target/release/raytrace layers assets/scenes/$s.toml -o renders/machined --no-preview
 done
 ./target/release/raytrace preview renders/machined
@@ -276,7 +277,9 @@ uniform along each edge with its corners inside the caps, and their scenes
 use the knob's lights 20 times as far away, so the light's direction (and so
 the shading) is the same all along an edge: a raised button, the same pushed
 in with an LED strip under the text for "on", and a recessed field with a
-lip for the combo box, plus its chevron arrow.
+lip for the combo box, plus its chevron arrow. The panel frame, which groups
+controls, is only a rounded rim and its shadow, empty inside so the window's
+background texture shows through.
 
 The background tile isn't ray traced: a mesh fine enough for sub-pixel grain
 over a whole tile would run to millions of triangles. The `background_tile`

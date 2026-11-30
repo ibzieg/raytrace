@@ -6,7 +6,8 @@
 //! drawn between `ring` and `body`, rotating layers turned about the canvas
 //! centre and the accent mask tinted. Sliders: a code-drawn track with its
 //! accent fill and the thumb art on top. Toggles: off and on, the on
-//! state's accent mask tinted. Compositing happens on
+//! state's accent mask tinted. Panel frames: 9-slices at a few sizes, with a
+//! couple of knobs inside. Compositing happens on
 //! sRGB-encoded values with straight alpha, as JUCE does.
 
 use std::path::Path;
@@ -50,6 +51,9 @@ const CONTROL_HEIGHT: usize = 48;
 const BUTTON_WIDTH: usize = 176;
 const COMBO_WIDTHS: [usize; 3] = [180, 240, 300];
 const GAP: usize = 16;
+/// Panel frames at a few sizes (2x), on the same 9-slice canvas.
+const PANEL_SIZES: [(usize, usize); 3] = [(300, 144), (170, 144), (250, 144)];
+const PANEL_ROW_HEIGHT: usize = 176;
 
 const GRID_BACKGROUND: [f32; 3] = rgb(0x243B42);
 const GRID_FOREGROUND: [f32; 3] = rgb(0x365963);
@@ -287,6 +291,7 @@ struct Graphics {
     combo: Option<Plane>,
     combo_hover: Option<Plane>,
     combo_arrow: Option<Plane>,
+    panel: Option<Plane>,
 }
 
 impl Graphics {
@@ -315,6 +320,7 @@ impl Graphics {
             combo: Plane::load(&file("combo-background"), NINE_SLICE, NINE_SLICE, false)?,
             combo_hover: Plane::load(&file("combo-background-hover"), NINE_SLICE, NINE_SLICE, false)?,
             combo_arrow: Plane::load(&file("combo-arrow"), ARROW, ARROW, false)?,
+            panel: Plane::load(&file("panel-frame"), NINE_SLICE, NINE_SLICE, false)?,
         })
     }
 
@@ -324,6 +330,7 @@ impl Graphics {
             && self.toggle_off.is_none()
             && self.buttons[0].is_none()
             && self.combo.is_none()
+            && self.panel.is_none()
     }
 
     /// A button state's art, falling back as the plugins do: hover to
@@ -335,7 +342,7 @@ impl Graphics {
 }
 
 /// The sheet: a row of cells per background for each kind of control found,
-/// knobs, then sliders, toggles, buttons and combo boxes.
+/// knobs, then sliders, toggles, buttons, combo boxes and panel frames.
 fn compose(graphics: &Graphics) -> Sheet {
     let backgrounds = [GRID_BACKGROUND, GRID_FOREGROUND];
     let toggles = graphics.toggle_off.as_ref().zip(graphics.toggle_on.as_ref());
@@ -345,6 +352,7 @@ fn compose(graphics: &Graphics) -> Sheet {
         toggles.map_or(0, |_| TOGGLE_CELL_HEIGHT),
         graphics.buttons[0].as_ref().map_or(0, |_| NINE_SLICE_ROW_HEIGHT),
         graphics.combo.as_ref().map_or(0, |_| NINE_SLICE_ROW_HEIGHT),
+        graphics.panel.as_ref().map_or(0, |_| PANEL_ROW_HEIGHT),
     ];
     let w = VALUES.len() * CELL;
     let h = row_heights.iter().sum::<usize>() * backgrounds.len();
@@ -391,6 +399,12 @@ fn compose(graphics: &Graphics) -> Sheet {
             draw_combo_row(&mut sheet, graphics, combo, top + row * NINE_SLICE_ROW_HEIGHT, bg);
         }
     }
+    top += row_heights[4] * backgrounds.len();
+    if let Some(panel) = &graphics.panel {
+        for (row, &bg) in backgrounds.iter().enumerate() {
+            draw_panel_row(&mut sheet, graphics, panel, top + row * PANEL_ROW_HEIGHT, bg);
+        }
+    }
     sheet
 }
 
@@ -421,6 +435,25 @@ fn draw_combo_row(sheet: &mut Sheet, graphics: &Graphics, combo: &Plane, y0: usi
         if let Some(arrow) = &graphics.combo_arrow {
             let centre = ((x + width) as f64 - (ARROW / 2 + ARROW / 2) as f64, (y + CONTROL_HEIGHT / 2) as f64);
             sheet.draw(arrow, centre.0, centre.1, 0.0, None);
+        }
+        x += width + GAP;
+    }
+}
+
+/// Panel frames at a few sizes, each around a row of knobs at different
+/// values, as they'd group controls.
+fn draw_panel_row(sheet: &mut Sheet, graphics: &Graphics, panel: &Plane, y0: usize, bg: [f32; 3]) {
+    sheet.fill(0, y0, sheet.w, PANEL_ROW_HEIGHT, bg);
+    let y = y0 + (PANEL_ROW_HEIGHT - PANEL_SIZES[0].1) / 2;
+    let mut x = GAP / 2;
+    for (i, &(width, height)) in PANEL_SIZES.iter().enumerate() {
+        sheet.draw_nine_slice(panel, x, y, width, height, None);
+        let knobs = (width - GAP) / CELL;
+        let left = x + (width - knobs * CELL) / 2;
+        for k in 0..knobs {
+            let (value, bipolar) = VALUES[(i + k) % VALUES.len()];
+            let cell = Cell { x0: left + k * CELL, y0: y + (height - CELL) / 2, height: CELL, bg };
+            draw_knob_layers(sheet, &cell, &graphics.knob, value, bipolar, accent_for(i + k));
         }
         x += width + GAP;
     }
@@ -469,6 +502,11 @@ impl Cell {
 /// there's no ring, with a code-drawn empty track).
 fn draw_knob_cell(sheet: &mut Sheet, cell: &Cell, layers: &[KnobLayer], value: f64, bipolar: bool, accent: [f32; 3]) {
     cell.fill(sheet);
+    draw_knob_layers(sheet, cell, layers, value, bipolar, accent);
+}
+
+/// A knob centred in `cell`, over what's already there.
+fn draw_knob_layers(sheet: &mut Sheet, cell: &Cell, layers: &[KnobLayer], value: f64, bipolar: bool, accent: [f32; 3]) {
     let (cx, cy) = cell.centre();
     let angle = -144.0 + 288.0 * value;
     let (from, to) = if bipolar { (angle.min(0.0), angle.max(0.0)) } else { (-144.0, angle) };
@@ -590,6 +628,18 @@ mod tests {
         assert_eq!(sheet.px[0], GRID_BACKGROUND);
         assert_eq!(sheet.px[(TOGGLE_CELL_HEIGHT + 1) * sheet.w], GRID_FOREGROUND);
         assert!(Graphics::default().is_empty());
+    }
+
+    #[test]
+    fn panel_frames_get_their_own_rows() {
+        let panels = Graphics { panel: Some(white(NINE_SLICE)), ..Graphics::default() };
+        assert!(!panels.is_empty());
+        let sheet = compose(&panels);
+        assert_eq!(sheet.h, 2 * PANEL_ROW_HEIGHT);
+        // The first panel covers its area; the gap before it is background.
+        let (x, y) = (GAP / 2 + PANEL_SIZES[0].0 / 2, PANEL_ROW_HEIGHT / 2);
+        assert_eq!(sheet.px[y * sheet.w + x], [1.0; 3]);
+        assert_eq!(sheet.px[y * sheet.w], GRID_BACKGROUND);
     }
 
     #[test]
